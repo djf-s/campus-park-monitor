@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% load django_bootstrap5 %}
+
+{% block content %}
+<div class="auth-container">
+    <div class="card auth-card p-4">
+        <div class="card-body">
+            <div class="auth-header">
+                <div class="auth-logo">
+                    <i class="bi bi-person-plus-fill"></i>
+                </div>
+                <h4 class="fw-bold mb-1">创建账户</h4>
+                <p class="text-muted small">注册以开始使用新吴云瞳分析系统</p>
+            </div>
+            
+            <form method="post">
+                {% csrf_token %}
+                {% bootstrap_form form %}
+                <div class="d-grid gap-2 mt-4">
+                    {% bootstrap_button "立即注册" button_type="submit" button_class="btn-success btn-lg" %}
+                </div>
+            </form>
+            
+            <div class="text-center mt-4 pt-3 border-top">
+                <p class="text-muted small mb-0">
+                    已有账号？ <a href="{% url 'login' %}" class="text-decoration-none fw-bold">直接登录</a>
+                </p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    document.addEventListener('DOMContentLoaded', function() {
+        var roleSelect = document.getElementById('id_role');
+        var adminKeyGroup = document.getElementById('id_admin_key').closest('.mb-3'); // 找到admin_key所在的form-group容器
+        
+        function toggleAdminKey() {
+            if (roleSelect.value === 'admin') {
+                adminKeyGroup.style.display = 'block';
+            } else {
+                adminKeyGroup.style.display = 'none';
+                document.getElementById('id_admin_key').value = ''; // 隐藏时清空输入
+            }
+        }
+        
+        // 初始化状态
+        toggleAdminKey();
+        
+        // 监听变化
+        roleSelect.addEventListener('change', toggleAdminKey);
+    });
+</script>
+{% endblock %}

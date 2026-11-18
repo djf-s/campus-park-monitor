@@ -1,0 +1,213 @@
+{% extends "base.html" %}
+
+{% block title %}告警规则 - 新吴云瞳分析系统{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
+    <h1 class="h2 text-primary fw-bold"><i class="bi bi-shield-check me-2"></i>告警规则</h1>
+    <div class="btn-toolbar mb-2 mb-md-0">
+        <button class="btn btn-success shadow-sm me-2" data-bs-toggle="modal" data-bs-target="#importModal">
+            <i class="bi bi-file-earmark-arrow-up me-1"></i>批量导入
+        </button>
+        <button class="btn btn-danger shadow-sm me-2" id="batchDeleteBtn" style="display:none;">
+            <i class="bi bi-trash me-1"></i>批量删除
+        </button>
+        <a href="{% url 'rule_create' %}" class="btn btn-primary shadow-sm">
+            <i class="bi bi-plus-lg me-1"></i>新增规则
+        </a>
+    </div>
+</div>
+
+<div class="card shadow-sm border-0">
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="bg-light">
+                    <tr>
+                        <th class="ps-3" style="width: 40px;"><input class="form-check-input" type="checkbox" id="selectAll"></th>
+                        <th>名称</th>
+                        <th>类型</th>
+                        <th>规则内容</th>
+                        <th>状态</th>
+                        <th>创建时间</th>
+                        <th class="text-end pe-3">操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for rule in rules %}
+                    <tr>
+                        <td class="ps-3"><input type="checkbox" class="form-check-input rule-checkbox" value="{{ rule.id }}"></td>
+                        <td class="fw-medium">{{ rule.name }}</td>
+                        <td>
+                            {% if rule.rule_type == 'static' %}
+                                <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">{{ rule.get_rule_type_display }}</span>
+                            {% else %}
+                                <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle">{{ rule.get_rule_type_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="font-monospace text-muted small">{{ rule.content }}</td>
+                        <td>
+                            {% if rule.is_active %}
+                            <span class="badge bg-success-subtle text-success border border-success"><i class="bi bi-check-circle-fill me-1 small"></i>启用</span>
+                            {% else %}
+                            <span class="badge bg-secondary-subtle text-secondary border border-secondary"><i class="bi bi-dash-circle me-1 small"></i>禁用</span>
+                            {% endif %}
+                        </td>
+                        <td class="text-muted small">{{ rule.created_at|date:"Y-m-d H:i" }}</td>
+                        <td class="text-end pe-3">
+                            <div class="btn-group">
+                                <a href="{% url 'rule_edit' rule.pk %}" class="btn btn-sm btn-outline-secondary" title="编辑">
+                                    <i class="bi bi-pencil-square"></i>
+                                </a>
+                                <a href="{% url 'rule_delete' rule.pk %}" class="btn btn-sm btn-outline-danger" title="删除">
+                                    <i class="bi bi-trash"></i>
+                                </a>
+                            </div>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="7" class="text-center text-muted py-5">
+                            <div class="mb-3"><i class="bi bi-shield-slash display-4 text-secondary opacity-50"></i></div>
+                            <p class="mb-0">暂无告警规则</p>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- 导入模态框 -->
+<div class="modal fade" id="importModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">批量导入重点车牌</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-info small mb-3">
+                    <i class="bi bi-info-circle me-1"></i>请上传 CSV 文件，每行一个车牌号。系统将自动创建为“重点车牌”规则。
+                </div>
+                
+                <!-- 文件上传表单 -->
+                <form id="importForm" enctype="multipart/form-data">
+                    <div class="mb-3">
+                        <label class="form-label fw-bold">选择CSV文件</label>
+                        <div class="input-group">
+                            <input type="file" class="form-control" name="file" accept=".csv">
+                            <a href="{% url 'download_rule_template' %}" class="btn btn-outline-secondary" title="下载模板">
+                                <i class="bi bi-download"></i> 模板
+                            </a>
+                        </div>
+                    </div>
+                </form>
+
+                <div class="mt-4">
+                    <p class="text-muted small mb-2 fw-bold">文件内容示例：</p>
+                    <div class="bg-light p-3 rounded border font-monospace text-dark small">
+                        京A88888<br>
+                        沪B12345<br>
+                        粤B66666
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" onclick="uploadRules()">
+                    <i class="bi bi-upload me-1"></i>开始导入
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    document.addEventListener('DOMContentLoaded', function() {
+        const selectAll = document.getElementById('selectAll');
+        const checkboxes = document.querySelectorAll('.rule-checkbox');
+        const batchDeleteBtn = document.getElementById('batchDeleteBtn');
+        
+        // 全选逻辑
+        selectAll.addEventListener('change', function() {
+            checkboxes.forEach(cb => cb.checked = this.checked);
+            updateBatchBtn();
+        });
+        
+        checkboxes.forEach(cb => {
+            cb.addEventListener('change', updateBatchBtn);
+        });
+        
+        function updateBatchBtn() {
+            const checkedCount = document.querySelectorAll('.rule-checkbox:checked').length;
+            batchDeleteBtn.style.display = checkedCount > 0 ? 'inline-block' : 'none';
+        }
+        
+        // 批量删除逻辑
+        batchDeleteBtn.addEventListener('click', function() {
+            if (!confirm('确定要删除选中的规则吗？')) return;
+            
+            const ids = Array.from(document.querySelectorAll('.rule-checkbox:checked')).map(cb => cb.value);
+            
+            fetch('/recognition/api/rules/delete_batch/', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': getCookie('csrftoken')
+                },
+                body: JSON.stringify({ids: ids})
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    location.reload();
+                } else {
+                    alert('删除失败: ' + data.message);
+                }
+            });
+        });
+    });
+
+    function uploadRules() {
+        const form = document.getElementById('importForm');
+        const formData = new FormData(form);
+        
+        // 移除旧的文本输入获取逻辑
+        
+        fetch('/recognition/api/rules/import/', {
+            method: 'POST',
+            headers: {
+                'X-CSRFToken': getCookie('csrftoken')
+            },
+            body: formData
+        })
+        .then(response => response.json())
+        .then(data => {
+            if (data.status === 'success') {
+                alert(`成功导入 ${data.count} 条规则`);
+                location.reload();
+            } else {
+                alert('导入失败: ' + data.message);
+            }
+        })
+        .catch(error => alert('上传出错: ' + error));
+    }
+
+    function getCookie(name) {
+        let cookieValue = null;
+        if (document.cookie && document.cookie !== '') {
+            const cookies = document.cookie.split(';');
+            for (let i = 0; i < cookies.length; i++) {
+                const cookie = cookies[i].trim();
+                if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                    cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                    break;
+                }
+            }
+        }
+        return cookieValue;
+    }
+</script>
+{% endblock %}

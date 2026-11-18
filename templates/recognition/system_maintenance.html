@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+
+{% block content %}
+<!-- Page Header -->
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <div>
+        <h4 class="mb-1"><i class="bi bi-tools me-2"></i>系统维护</h4>
+        <p class="text-muted mb-0">管理系统配置、数据清理与备份恢复</p>
+    </div>
+</div>
+
+{% if messages %}
+<div class="messages mb-4">
+    {% for message in messages %}
+    <div class="alert alert-{{ message.tags }} alert-dismissible fade show shadow-sm border-0" role="alert">
+        <i class="bi {% if message.tags == 'success' %}bi-check-circle{% else %}bi-info-circle{% endif %} me-2"></i>
+        {{ message }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
+
+<div class="row g-4">
+    <!-- 自动清理配置 -->
+    <div class="col-12">
+        <div class="card shadow-sm border-0 h-100">
+            <div class="card-header bg-white py-3">
+                <h5 class="card-title mb-0 text-primary"><i class="bi bi-recycle me-2"></i>自动清理设置</h5>
+            </div>
+            <div class="card-body">
+                <form method="post" class="row align-items-end g-3">
+                    {% csrf_token %}
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">数据保留天数</label>
+                        <div class="input-group">
+                            <input type="number" name="retention_days" class="form-control" value="{{ retention_days }}" min="1">
+                            <span class="input-group-text bg-light">天</span>
+                        </div>
+                        <div class="form-text text-muted"><i class="bi bi-info-circle me-1"></i>系统将自动清理超过此天数的识别记录、告警日志和抓拍图片。</div>
+                    </div>
+                    <div class="col-md-3">
+                        <button type="submit" class="btn btn-primary w-100">
+                            <i class="bi bi-save me-1"></i>保存配置
+                        </button>
+                    </div>
+                    <div class="col-md-3">
+                        <a href="{% url 'run_cleanup_now' %}" class="btn btn-outline-danger w-100" onclick="return confirm('确定要立即运行清理吗？这将永久删除旧数据。')">
+                            <i class="bi bi-trash me-1"></i>立即运行清理
+                        </a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- 临时文件清理 -->
+    <div class="col-12">
+        <div class="card shadow-sm border-0">
+            <div class="card-header bg-white py-3">
+                <h5 class="card-title mb-0 text-secondary"><i class="bi bi-hdd-rack me-2"></i>存储空间维护</h5>
+            </div>
+            <div class="card-body">
+                <div class="row align-items-center">
+                    <div class="col-md-8">
+                        <h6 class="fw-bold">清理上传视频缓存</h6>
+                        <p class="text-muted mb-0 small">清理用户上传的临时视频文件。系统会自动清理24小时前的文件，您也可以手动立即清理以释放空间。</p>
+                    </div>
+                    <div class="col-md-4 text-end">
+                        <a href="{% url 'clean_video_cache' %}" class="btn btn-outline-secondary" onclick="return confirm('确定要清理所有临时视频文件吗？正在运行的上传任务可能会中断。')">
+                            <i class="bi bi-trash2 me-1"></i>清理视频缓存
+                        </a>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+    <!-- 备份 -->
+    <div class="col-md-6">
+        <div class="card shadow-sm border-0 h-100">
+            <div class="card-header bg-primary text-white py-3">
+                <h5 class="card-title mb-0"><i class="bi bi-cloud-download me-2"></i>数据备份</h5>
+            </div>
+            <div class="card-body">
+                <p class="card-text text-muted mb-3">
+                    备份内容包括系统数据库 (所有配置、识别记录、告警记录) 以及识别抓拍的照片文件 (media/snapshots)。
+                </p>
+                <div class="alert alert-primary bg-opacity-10 border-primary border-opacity-25 text-primary mb-4">
+                    <div class="d-flex">
+                        <i class="bi bi-info-circle-fill me-2 mt-1"></i>
+                        <small>备份文件为 ZIP 压缩包，包含 SQL 数据与图片文件。备份过程可能需要几分钟，请耐心等待。</small>
+                    </div>
+                </div>
+                <div class="mt-auto">
+                    <a href="{% url 'download_system_backup' %}" class="btn btn-primary w-100">
+                        <i class="bi bi-download me-2"></i>立即下载全量备份
+                    </a>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 恢复 -->
+    <div class="col-md-6">
+        <div class="card shadow-sm border-0 h-100">
+            <div class="card-header bg-danger text-white py-3">
+                <h5 class="card-title mb-0"><i class="bi bi-cloud-upload me-2"></i>数据恢复</h5>
+            </div>
+            <div class="card-body">
+                <div class="alert alert-danger bg-opacity-10 border-danger border-opacity-25 text-danger mb-3">
+                    <div class="d-flex">
+                        <i class="bi bi-exclamation-triangle-fill me-2 mt-1"></i>
+                        <div>
+                            <strong>警告：</strong> 恢复操作将覆盖当前系统的数据库配置！请谨慎操作。
+                        </div>
+                    </div>
+                </div>
+                
+                <form action="{% url 'restore_system_backup' %}" method="post" enctype="multipart/form-data" onsubmit="return confirm('确定要恢复数据吗？这将覆盖当前系统数据！');">
+                    {% csrf_token %}
+                    <div class="mb-3">
+                        <label for="backup_file" class="form-label fw-bold">选择备份文件 (.zip)</label>
+                        <input class="form-control" type="file" id="backup_file" name="backup_file" accept=".zip" required>
+                    </div>
+                    <button type="submit" class="btn btn-danger w-100">
+                        <i class="bi bi-arrow-counterclockwise me-2"></i>开始恢复数据
+                    </button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

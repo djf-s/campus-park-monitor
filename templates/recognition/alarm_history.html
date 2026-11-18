@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+
+{% block content %}
+<!-- Page Header -->
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <div>
+        <h4 class="mb-1"><i class="bi bi-bell-fill me-2 text-danger"></i>告警记录归档</h4>
+        <p class="text-muted mb-0">查看所有历史告警事件及其处理状态</p>
+    </div>
+    <div>
+        <a href="{% url 'export_alarm_csv' %}?plate={{ plate|default:'' }}&rule_type={{ rule_type|default:'' }}&status={{ status|default:'' }}&date_from={{ date_from|default:'' }}&date_to={{ date_to|default:'' }}" class="btn btn-success shadow-sm">
+            <i class="bi bi-file-earmark-excel me-1"></i>导出CSV
+        </a>
+    </div>
+</div>
+
+<div class="card shadow-sm border-0">
+    <!-- 筛选栏 -->
+    <div class="card-header bg-white py-3">
+        <form method="get" class="row g-2 align-items-center">
+            <div class="col-md-2">
+                <div class="input-group input-group-sm">
+                    <span class="input-group-text bg-light"><i class="bi bi-card-heading"></i></span>
+                    <input type="text" class="form-control" name="plate" placeholder="车牌号" value="{{ plate|default:'' }}">
+                </div>
+            </div>
+            <div class="col-md-2">
+                <select class="form-select form-select-sm" name="rule_type">
+                    <option value="">所有告警类型</option>
+                    <option value="plate" {% if rule_type == 'plate' %}selected{% endif %}>重点车牌</option>
+                    <option value="static" {% if rule_type == 'static' %}selected{% endif %}>静止超时</option>
+                </select>
+            </div>
+            <div class="col-md-2">
+                <select class="form-select form-select-sm" name="status">
+                    <option value="">所有状态</option>
+                    <option value="new" {% if status == 'new' %}selected{% endif %}>未处理</option>
+                    <option value="processed" {% if status == 'processed' %}selected{% endif %}>已处理</option>
+                </select>
+            </div>
+            <div class="col-md-2">
+                <input type="date" class="form-control form-control-sm" name="date_from" value="{{ date_from|default:'' }}" placeholder="开始日期">
+            </div>
+            <div class="col-md-2">
+                <input type="date" class="form-control form-control-sm" name="date_to" value="{{ date_to|default:'' }}" placeholder="结束日期">
+            </div>
+            <div class="col-md-2">
+                <button type="submit" class="btn btn-sm btn-primary w-100">
+                    <i class="bi bi-search me-1"></i>查询
+                </button>
+            </div>
+        </form>
+    </div>
+
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light text-muted small text-uppercase">
+                    <tr>
+                        <th class="ps-3">告警时间</th>
+                        <th>车牌号</th>
+                        <th>告警类型</th>
+                        <th>告警消息</th>
+                        <th>触发位置</th>
+                        <th>状态</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for alarm in page_obj %}
+                    <tr id="alarm-row-{{ alarm.id }}">
+                        <td class="ps-3 text-nowrap text-muted small">{{ alarm.created_at|date:"Y-m-d H:i:s" }}</td>
+                        <td class="fw-bold text-dark">{{ alarm.recognition_event.plate_number }}</td>
+                        <td>
+                            {% if alarm.rule.rule_type == 'static' %}
+                                <span class="badge bg-warning text-dark bg-opacity-75 border border-warning rounded-pill">静止超时</span>
+                            {% else %}
+                                <span class="badge bg-danger bg-opacity-75 border border-danger rounded-pill">重点车牌</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ alarm.message }}</td>
+                        <td>
+                            {% if alarm.recognition_event.camera %}
+                                <span class="badge bg-light text-dark border"><i class="bi bi-camera-video me-1"></i>{{ alarm.recognition_event.camera.name }}</span>
+                            {% else %}
+                                <span class="text-muted small">未知设备</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if alarm.status == 'new' %}
+                                <span class="badge bg-danger">未处理</span>
+                            {% else %}
+                                <span class="badge bg-success">已处理</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if alarm.status == 'new' %}
+                                <button class="btn btn-sm btn-outline-success py-0" onclick="markProcessed({{ alarm.id }})">
+                                    <i class="bi bi-check-lg"></i> 标记
+                                </button>
+                            {% else %}
+                                <span class="text-muted small"><i class="bi bi-check-all me-1"></i>{{ alarm.processed_at|date:"m-d H:i" }}</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="7" class="text-center text-muted py-5">
+                            <i class="bi bi-bell-slash fs-1 d-block mb-2 text-secondary"></i>
+                            暂无告警记录
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    
+    <!-- 分页 -->
+    {% if page_obj.paginator.num_pages > 1 %}
+    <div class="card-footer bg-white py-3">
+        <nav aria-label="Page navigation">
+            <ul class="pagination justify-content-center mb-0">
+                {% if page_obj.has_previous %}
+                <li class="page-item">
+                    <a class="page-link" href="?page={{ page_obj.previous_page_number }}&plate={{ plate|default:'' }}&rule_type={{ rule_type|default:'' }}&status={{ status|default:'' }}&date_from={{ date_from|default:'' }}&date_to={{ date_to|default:'' }}">上一页</a>
+                </li>
+                {% endif %}
+                
+                <li class="page-item disabled">
+                    <span class="page-link border-0">第 {{ page_obj.number }} / {{ page_obj.paginator.num_pages }} 页</span>
+                </li>
+                
+                {% if page_obj.has_next %}
+                <li class="page-item">
+                    <a class="page-link" href="?page={{ page_obj.next_page_number }}&plate={{ plate|default:'' }}&rule_type={{ rule_type|default:'' }}&status={{ status|default:'' }}&date_from={{ date_from|default:'' }}&date_to={{ date_to|default:'' }}">下一页</a>
+                </li>
+                {% endif %}
+            </ul>
+        </nav>
+    </div>
+    {% endif %}
+</div>
+
+<script>
+function markProcessed(id) {
+    if (!confirm('确定标记为已处理？')) return;
+    
+    fetch(`/recognition/api/alarm/${id}/process/`, {
+        method: 'POST',
+        headers: {
+            'X-CSRFToken': '{{ csrf_token }}'
+        }
+    })
+    .then(response => response.json())
+    .then(data => {
+        if (data.status === 'success') {
+            location.reload();
+        } else {
+            alert('操作失败: ' + data.message);
+        }
+    });
+}
+</script>
+{% endblock %}

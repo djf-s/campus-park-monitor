@@ -1,0 +1,144 @@
+{% extends 'base.html' %}
+
+{% block title %}设备回收站 - 新吴云瞳分析系统{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
+    <h1 class="h2 text-secondary fw-bold"><i class="bi bi-trash me-2"></i>设备回收站</h1>
+    <div class="btn-toolbar mb-2 mb-md-0">
+        <button type="button" class="btn btn-success shadow-sm me-2 d-none" id="batchRestoreBtn" onclick="batchAction('restore')">
+            <i class="bi bi-arrow-counterclockwise me-1"></i>批量恢复 <span class="badge bg-white text-success ms-1" id="restoreCount">0</span>
+        </button>
+        <button type="button" class="btn btn-danger shadow-sm me-2 d-none" id="batchPurgeBtn" onclick="batchAction('permanent_delete')">
+            <i class="bi bi-x-circle me-1"></i>彻底删除 <span class="badge bg-white text-danger ms-1" id="purgeCount">0</span>
+        </button>
+        <a href="{% url 'device_list' %}" class="btn btn-outline-primary shadow-sm">
+            <i class="bi bi-arrow-left me-1"></i>返回列表
+        </a>
+    </div>
+</div>
+
+<div class="card shadow-sm border-0">
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="bg-light">
+                    <tr>
+                        <th class="ps-3" style="width: 40px;">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="selectAll">
+                            </div>
+                        </th>
+                        <th>名称</th>
+                        <th>类型</th>
+                        <th>地址/路径</th>
+                        <th>删除时间</th>
+                        <th class="text-end pe-3">操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for device in devices %}
+                    <tr>
+                        <td class="ps-3">
+                            <div class="form-check">
+                                <input class="form-check-input device-check" type="checkbox" value="{{ device.id }}">
+                            </div>
+                        </td>
+                        <td>
+                            <span class="fw-medium text-muted text-decoration-line-through">{{ device.name }}</span>
+                        </td>
+                        <td><span class="badge bg-light text-dark border">{{ device.get_source_type_display }}</span></td>
+                        <td title="{{ device.source_address }}" class="text-muted small font-monospace">{{ device.source_address|truncatechars:30 }}</td>
+                        <td class="small text-danger">{{ device.deleted_at|date:"Y-m-d H:i:s" }}</td>
+                        <td class="text-end pe-3">
+                            <button onclick="singleAction({{ device.id }}, 'restore')" class="btn btn-sm btn-outline-success" title="恢复">
+                                <i class="bi bi-arrow-counterclockwise"></i>
+                            </button>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="6" class="text-center text-muted py-5">
+                            <div class="mb-3"><i class="bi bi-recycle display-4 text-secondary opacity-50"></i></div>
+                            <p class="mb-0">回收站为空</p>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<script>
+    // Checkbox Logic
+    const selectAll = document.getElementById('selectAll');
+    const checkboxes = document.querySelectorAll('.device-check');
+    const batchRestoreBtn = document.getElementById('batchRestoreBtn');
+    const batchPurgeBtn = document.getElementById('batchPurgeBtn');
+    const restoreCountSpan = document.getElementById('restoreCount');
+    const purgeCountSpan = document.getElementById('purgeCount');
+    
+    function updateBatchBtn() {
+        const checked = document.querySelectorAll('.device-check:checked');
+        const count = checked.length;
+        restoreCountSpan.textContent = count;
+        purgeCountSpan.textContent = count;
+        
+        if (count > 0) {
+            batchRestoreBtn.classList.remove('d-none');
+            batchPurgeBtn.classList.remove('d-none');
+        } else {
+            batchRestoreBtn.classList.add('d-none');
+            batchPurgeBtn.classList.add('d-none');
+        }
+    }
+    
+    selectAll.addEventListener('change', function() {
+        checkboxes.forEach(cb => cb.checked = this.checked);
+        updateBatchBtn();
+    });
+    
+    checkboxes.forEach(cb => {
+        cb.addEventListener('change', updateBatchBtn);
+    });
+    
+    function batchAction(action) {
+        const checked = document.querySelectorAll('.device-check:checked');
+        const ids = Array.from(checked).map(cb => parseInt(cb.value));
+        
+        if (action === 'permanent_delete') {
+            if (!confirm(`确定要彻底删除这 ${ids.length} 个设备吗？此操作无法撤销！`)) return;
+        }
+        
+        submitAction(ids, action);
+    }
+    
+    function singleAction(id, action) {
+        submitAction([id], action);
+    }
+    
+    function submitAction(ids, action) {
+        fetch('{% url "batch_operate_devices" %}', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': '{{ csrf_token }}'
+            },
+            body: JSON.stringify({
+                ids: ids,
+                action: action
+            })
+        })
+        .then(res => res.json())
+        .then(data => {
+            if (data.status === 'success') {
+                location.reload();
+            } else {
+                alert('操作失败: ' + data.message);
+            }
+        })
+        .catch(err => alert('请求失败'));
+    }
+</script>
+{% endblock %}

@@ -1,0 +1,188 @@
+{% extends 'base.html' %}
+
+{% block title %}设备管理 - 新吴云瞳分析系统{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
+    <h1 class="h2 text-primary fw-bold"><i class="bi bi-camera-video me-2"></i>设备管理</h1>
+    <div class="btn-toolbar mb-2 mb-md-0">
+        <a href="{% url 'device_recycle_bin' %}" class="btn btn-outline-secondary me-2 shadow-sm">
+            <i class="bi bi-trash me-1"></i>回收站
+        </a>
+        <button type="button" class="btn btn-danger shadow-sm me-2 d-none" id="batchDeleteBtn" onclick="batchDelete()">
+            <i class="bi bi-trash me-1"></i>批量删除 <span class="badge bg-white text-danger ms-1" id="selectedCount">0</span>
+        </button>
+        <a href="{% url 'device_create' %}" class="btn btn-primary shadow-sm">
+            <i class="bi bi-plus-lg me-1"></i>添加设备
+        </a>
+    </div>
+</div>
+
+<div class="card shadow-sm border-0">
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="bg-light">
+                    <tr>
+                        <th class="ps-3" style="width: 40px;">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="selectAll">
+                            </div>
+                        </th>
+                        <th>名称</th>
+                        <th>类型</th>
+                        <th>地址/路径</th>
+                        <th>状态</th>
+                        <th>运行时长</th>
+                        <th>最后心跳</th>
+                        <th>异常信息</th>
+                        <th class="text-end pe-3">操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for device in devices %}
+                    <tr>
+                        <td class="ps-3">
+                            <div class="form-check">
+                                <input class="form-check-input device-check" type="checkbox" value="{{ device.id }}">
+                            </div>
+                        </td>
+                        <td>
+                            <span class="fw-medium">{{ device.name }}</span>
+                            {% if device.role == 'entry' %}
+                                <span class="badge bg-info text-dark ms-1" style="font-size: 0.65rem;">入口</span>
+                            {% elif device.role == 'exit' %}
+                                <span class="badge bg-warning text-dark ms-1" style="font-size: 0.65rem;">出口</span>
+                            {% endif %}
+                        </td>
+                        <td><span class="badge bg-light text-dark border">{{ device.get_source_type_display }}</span></td>
+                        <td title="{{ device.source_address }}" class="text-muted small font-monospace">{{ device.source_address|truncatechars:30 }}</td>
+                        <td>
+                            {% if device.status == 'online' %}
+                                <span class="badge bg-success-subtle text-success border border-success"><i class="bi bi-circle-fill me-1 small"></i>在线</span>
+                            {% elif device.status == 'error' %}
+                                <span class="badge bg-danger-subtle text-danger border border-danger"><i class="bi bi-exclamation-circle-fill me-1 small"></i>异常</span>
+                            {% else %}
+                                <span class="badge bg-secondary-subtle text-secondary border border-secondary"><i class="bi bi-dash-circle me-1 small"></i>离线</span>
+                            {% endif %}
+                        </td>
+                        <td class="small">{{ device.get_runtime_display }}</td>
+                        <td class="small text-muted">{{ device.last_heartbeat|date:"m-d H:i:s"|default:"-" }}</td>
+                        <td class="text-danger small text-truncate" style="max-width: 150px;" title="{{ device.error_message }}">{{ device.error_message|default:"" }}</td>
+                        <td class="text-end pe-3">
+                            <div class="btn-group">
+                                <a href="{% url 'device_edit' device.id %}" class="btn btn-sm btn-outline-secondary" title="编辑">
+                                    <i class="bi bi-pencil-square"></i>
+                                </a>
+                                <a href="{% url 'device_delete' device.id %}" class="btn btn-sm btn-outline-danger" title="删除">
+                                    <i class="bi bi-trash"></i>
+                                </a>
+                            </div>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="9" class="text-center text-muted py-5">
+                            <div class="mb-3"><i class="bi bi-camera-video-off display-4 text-secondary opacity-50"></i></div>
+                            <p class="mb-0">暂无监控设备</p>
+                            <small>点击右上角按钮添加新设备</small>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- Batch Delete Confirmation Modal -->
+<div class="modal fade" id="batchDeleteModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">确认批量删除</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p>确定要删除选中的 <span id="confirmCount" class="fw-bold text-danger">0</span> 个设备吗？</p>
+                <p class="text-muted small">这些设备将被移入回收站，您可以稍后在回收站中恢复它们。</p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-danger" id="confirmDeleteBtn">确认删除</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    // Checkbox Logic
+    const selectAll = document.getElementById('selectAll');
+    const checkboxes = document.querySelectorAll('.device-check');
+    const batchDeleteBtn = document.getElementById('batchDeleteBtn');
+    const selectedCountSpan = document.getElementById('selectedCount');
+    const batchDeleteModal = new bootstrap.Modal(document.getElementById('batchDeleteModal'));
+    
+    function updateBatchBtn() {
+        const checked = document.querySelectorAll('.device-check:checked');
+        const count = checked.length;
+        selectedCountSpan.textContent = count;
+        if (count > 0) {
+            batchDeleteBtn.classList.remove('d-none');
+        } else {
+            batchDeleteBtn.classList.add('d-none');
+        }
+    }
+    
+    selectAll.addEventListener('change', function() {
+        checkboxes.forEach(cb => cb.checked = this.checked);
+        updateBatchBtn();
+    });
+    
+    checkboxes.forEach(cb => {
+        cb.addEventListener('change', updateBatchBtn);
+    });
+    
+    function batchDelete() {
+        const checked = document.querySelectorAll('.device-check:checked');
+        document.getElementById('confirmCount').textContent = checked.length;
+        batchDeleteModal.show();
+    }
+    
+    document.getElementById('confirmDeleteBtn').addEventListener('click', function() {
+        const checked = document.querySelectorAll('.device-check:checked');
+        const ids = Array.from(checked).map(cb => parseInt(cb.value));
+        
+        fetch('{% url "batch_operate_devices" %}', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': '{{ csrf_token }}'
+            },
+            body: JSON.stringify({
+                ids: ids,
+                action: 'delete'
+            })
+        })
+        .then(res => res.json())
+        .then(data => {
+            if (data.status === 'success') {
+                location.reload();
+            } else {
+                alert('操作失败: ' + data.message);
+            }
+        })
+        .catch(err => alert('请求失败'));
+    });
+
+    // Simple auto-refresh every 10 seconds to update status (pause if user interacting)
+    let isInteracting = false;
+    document.addEventListener('click', () => isInteracting = true);
+    
+    setTimeout(function(){
+       if (!isInteracting && document.querySelectorAll('.device-check:checked').length === 0) {
+           location.reload();
+       }
+    }, 10000);
+</script>
+{% endblock %}

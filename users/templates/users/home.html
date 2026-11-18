@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container py-4">
+    <!-- Welcome Header -->
+    <div class="row mb-4 align-items-center">
+        <div class="col-md-8">
+            <h1 class="display-5 fw-bold text-primary">欢迎回来, {{ user.username }}!</h1>
+            <p class="lead text-muted">当前身份: <span class="badge bg-secondary">{{ user.get_role_display }}</span> | 系统状态: <span class="badge bg-success">运行正常</span></p>
+        </div>
+        <div class="col-md-4 text-md-end">
+            <p class="text-muted small mb-0">{% now "Y-m-d H:i" %}</p>
+        </div>
+    </div>
+
+    <!-- Quick Actions Grid -->
+    <div class="row g-4">
+        
+        <!-- Section: Real-time Monitoring -->
+        <div class="col-12">
+            <h5 class="border-bottom pb-2 mb-3"><i class="bi bi-camera-video me-2"></i>实时监控中心</h5>
+        </div>
+
+        <div class="col-md-6 col-lg-3">
+            <div class="card h-100 shadow-sm hover-shadow transition-all">
+                <div class="card-body text-center">
+                    <div class="display-4 text-primary mb-3"><i class="bi bi-car-front-fill"></i></div>
+                    <h5 class="card-title">车辆识别监控</h5>
+                    <p class="card-text text-muted small">实时车牌识别与车辆属性分析</p>
+                    <a href="{% url 'monitor' %}" class="btn btn-outline-primary stretched-link">进入监控</a>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-6 col-lg-3">
+            <div class="card h-100 shadow-sm hover-shadow">
+                <div class="card-body text-center">
+                    <div class="display-4 text-success mb-3"><i class="bi bi-people-fill"></i></div>
+                    <h5 class="card-title">人流/车流统计</h5>
+                    <p class="card-text text-muted small">实时流量监测与趋势分析</p>
+                    <a href="{% url 'monitor_flow' %}" class="btn btn-outline-success stretched-link">进入统计</a>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-6 col-lg-3">
+            <div class="card h-100 shadow-sm hover-shadow">
+                <div class="card-body text-center">
+                    <div class="display-4 text-warning mb-3"><i class="bi bi-bicycle"></i></div>
+                    <h5 class="card-title">头盔佩戴检测</h5>
+                    <p class="card-text text-muted small">电动车头盔佩戴合规检测</p>
+                    <a href="{% url 'monitor_helmet' %}" class="btn btn-outline-warning stretched-link">进入检测</a>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-6 col-lg-3">
+            <div class="card h-100 shadow-sm hover-shadow">
+                <div class="card-body text-center">
+                    <div class="display-4 text-info mb-3"><i class="bi bi-p-square"></i></div>
+                    <h5 class="card-title">车位管理监控</h5>
+                    <p class="card-text text-muted small">停车场车位占用与剩余统计</p>
+                    <a href="{% url 'monitor' %}?mode=parking" class="btn btn-outline-info stretched-link">进入管理</a>
+                </div>
+            </div>
+        </div>
+
+        <!-- Section: Data Reports -->
+        <div class="col-12 mt-4">
+            <h5 class="border-bottom pb-2 mb-3"><i class="bi bi-bar-chart-line me-2"></i>数据报表</h5>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card h-100 shadow-sm border-0 bg-light">
+                <div class="card-body d-flex align-items-center">
+                    <div class="fs-1 text-secondary me-3"><i class="bi bi-list-ul"></i></div>
+                    <div>
+                        <h6 class="card-title mb-1">识别记录查询</h6>
+                        <p class="card-text text-muted small mb-2">查询历史车牌、人流记录</p>
+                        <a href="{% url 'history' %}" class="btn btn-sm btn-secondary">查看记录</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card h-100 shadow-sm border-0 bg-light">
+                <div class="card-body d-flex align-items-center">
+                    <div class="fs-1 text-danger me-3"><i class="bi bi-exclamation-triangle"></i></div>
+                    <div>
+                        <h6 class="card-title mb-1">告警日志</h6>
+                        <p class="card-text text-muted small mb-2">查看系统告警与异常事件</p>
+                        <a href="{% url 'alarm_history' %}" class="btn btn-sm btn-danger">查看告警</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card h-100 shadow-sm border-0 bg-light">
+                <div class="card-body d-flex align-items-center">
+                    <div class="fs-1 text-primary me-3"><i class="bi bi-pie-chart"></i></div>
+                    <div>
+                        <h6 class="card-title mb-1">数据统计分析</h6>
+                        <p class="card-text text-muted small mb-2">可视化数据看板与图表</p>
+                        <a href="{% url 'statistics' %}" class="btn btn-sm btn-primary">进入分析</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Section: System Management (Admin Only) -->
+        {% if user.role == 'admin' %}
+        <div class="col-12 mt-4">
+            <h5 class="border-bottom pb-2 mb-3 text-danger"><i class="bi bi-gear-fill me-2"></i>系统管理</h5>
+        </div>
+
+        <div class="col-md-6 col-lg-3">
+            <a href="{% url 'device_list' %}" class="text-decoration-none">
+                <div class="card h-100 border-danger border-opacity-25 bg-danger bg-opacity-10 hover-shadow">
+                    <div class="card-body text-center">
+                        <i class="bi bi-camera fs-2 text-danger mb-2"></i>
+                        <h6 class="card-title text-danger">设备管理</h6>
+                    </div>
+                </div>
+            </a>
+        </div>
+
+        <div class="col-md-6 col-lg-3">
+            <a href="{% url 'rule_list' %}" class="text-decoration-none">
+                <div class="card h-100 border-danger border-opacity-25 bg-danger bg-opacity-10 hover-shadow">
+                    <div class="card-body text-center">
+                        <i class="bi bi-shield-check fs-2 text-danger mb-2"></i>
+                        <h6 class="card-title text-danger">告警规则</h6>
+                    </div>
+                </div>
+            </a>
+        </div>
+
+        <div class="col-md-6 col-lg-3">
+            <a href="{% url 'system_maintenance' %}" class="text-decoration-none">
+                <div class="card h-100 border-danger border-opacity-25 bg-danger bg-opacity-10 hover-shadow">
+                    <div class="card-body text-center">
+                        <i class="bi bi-tools fs-2 text-danger mb-2"></i>
+                        <h6 class="card-title text-danger">系统维护</h6>
+                    </div>
+                </div>
+            </a>
+        </div>
+        
+        {% endif %}
+
+    </div>
+</div>
+
+<style>
+    .hover-shadow:hover {
+        transform: translateY(-5px);
+        box-shadow: 0 .5rem 1rem rgba(0,0,0,.15)!important;
+        transition: all 0.3s ease;
+    }
+    .transition-all {
+        transition: all 0.3s ease;
+    }
+</style>
+{% endblock %}

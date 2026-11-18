@@ -1,0 +1,434 @@
+{% extends "base.html" %}
+{% load django_bootstrap5 %}
+
+{% block title %}识别记录 - 新吴云瞳分析系统{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
+    <h1 class="h2 text-primary fw-bold"><i class="bi bi-clock-history me-2"></i>识别记录</h1>
+</div>
+
+<div class="card shadow-sm border-0 mb-4">
+    <div class="card-header bg-white py-3">
+        <h6 class="mb-0 fw-bold text-muted"><i class="bi bi-funnel me-2"></i>筛选条件</h6>
+    </div>
+    <div class="card-body">
+        <form method="get" class="row g-3">
+            <!-- Row 1: Basic Info -->
+            <div class="col-md-4">
+                <label class="form-label small text-muted">车牌号</label>
+                <div class="input-group input-group-sm">
+                    <span class="input-group-text bg-light"><i class="bi bi-card-text"></i></span>
+                    <input type="text" name="plate" class="form-control" value="{{ plate|default:'' }}" placeholder="支持通配符 * (例如 *888*)">
+                </div>
+            </div>
+            <div class="col-md-4">
+                <label class="form-label small text-muted">车辆颜色</label>
+                <div class="input-group input-group-sm">
+                    <span class="input-group-text bg-light"><i class="bi bi-palette"></i></span>
+                    <input type="text" name="color" class="form-control" value="{{ color|default:'' }}">
+                </div>
+            </div>
+            <div class="col-md-4">
+                <label class="form-label small text-muted">来源设备</label>
+                <select name="camera_id" class="form-select form-select-sm">
+                    <option value="">所有设备</option>
+                    {% for cam in cameras %}
+                    <option value="{{ cam.id }}" {% if camera_id == cam.id %}selected{% endif %}>{{ cam.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <!-- Row 2: Ranges -->
+            <div class="col-md-4">
+                <label class="form-label small text-muted">日期范围</label>
+                <div class="input-group input-group-sm">
+                    <input type="date" name="date_from" class="form-control" value="{{ date_from|default:'' }}">
+                    <span class="input-group-text">至</span>
+                    <input type="date" name="date_to" class="form-control" value="{{ date_to|default:'' }}">
+                </div>
+            </div>
+            <div class="col-md-4">
+                <label class="form-label small text-muted">置信度范围</label>
+                <div class="input-group input-group-sm">
+                    <input type="number" step="0.01" name="conf_min" class="form-control" placeholder="0.0" value="{{ conf_min|default:'' }}">
+                    <span class="input-group-text">-</span>
+                    <input type="number" step="0.01" name="conf_max" class="form-control" placeholder="1.0" value="{{ conf_max|default:'' }}">
+                </div>
+            </div>
+            <div class="col-md-4">
+                <label class="form-label small text-muted">静止时长(秒)</label>
+                <div class="input-group input-group-sm">
+                    <input type="number" step="0.1" name="static_min" class="form-control" placeholder="Min" value="{{ static_min|default:'' }}">
+                    <span class="input-group-text">-</span>
+                    <input type="number" step="0.1" name="static_max" class="form-control" placeholder="Max" value="{{ static_max|default:'' }}">
+                </div>
+            </div>
+
+            <!-- Row 3: Sorting & Actions -->
+            <div class="col-md-4">
+                <label class="form-label small text-muted">排序方式</label>
+                <div class="input-group input-group-sm">
+                    <select name="sort_by" class="form-select">
+                        <option value="timestamp" {% if sort_by == 'timestamp' %}selected{% endif %}>识别时间</option>
+                        <option value="confidence" {% if sort_by == 'confidence' %}selected{% endif %}>置信度</option>
+                        <option value="static_duration" {% if sort_by == 'static_duration' %}selected{% endif %}>静止时长</option>
+                    </select>
+                    <select name="order" class="form-select" style="max-width: 100px;">
+                        <option value="desc" {% if order == 'desc' %}selected{% endif %}>降序</option>
+                        <option value="asc" {% if order == 'asc' %}selected{% endif %}>升序</option>
+                    </select>
+                </div>
+            </div>
+            <div class="col-md-8 d-flex align-items-end justify-content-end">
+                <a href="{% url 'history' %}" class="btn btn-sm btn-outline-secondary me-2">
+                    <i class="bi bi-arrow-counterclockwise"></i> 重置
+                </a>
+                <button type="submit" class="btn btn-sm btn-primary px-4">
+                    <i class="bi bi-search me-1"></i>搜索
+                </button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="card shadow-sm border-0">
+    <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+        <h6 class="mb-0 fw-bold text-muted"><i class="bi bi-list-ul me-2"></i>记录列表 <span class="badge bg-secondary rounded-pill ms-2">{{ page_obj.paginator.count }}</span></h6>
+        <div>
+            <div class="btn-group me-2" role="group">
+                <button type="button" class="btn btn-sm btn-outline-success" onclick="batchExportCSV()">
+                    <i class="bi bi-file-earmark-excel me-1"></i>导出CSV
+                </button>
+                <button type="button" class="btn btn-sm btn-outline-primary" onclick="batchDownloadPhotos()">
+                    <i class="bi bi-images me-1"></i>下载照片
+                </button>
+                <!-- 重识别按钮已隐藏
+                <button type="button" class="btn btn-sm btn-outline-warning" onclick="batchReRecognize()">
+                    <i class="bi bi-lightning-charge me-1"></i>重识别
+                </button>
+                -->
+                {% if user.role == 'admin' %}
+                <button type="button" class="btn btn-sm btn-outline-danger" onclick="batchDelete()">
+                    <i class="bi bi-trash me-1"></i>批量删除
+                </button>
+                {% endif %}
+            </div>
+            
+            <a href="{% url 'export_history_csv' %}?{{ request.GET.urlencode }}" class="btn btn-sm btn-success">
+                <i class="bi bi-cloud-download me-1"></i>全部导出
+            </a>
+        </div>
+    </div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="bg-light">
+                    <tr>
+                        <th class="ps-3" style="width: 40px;">
+                            <input class="form-check-input" type="checkbox" id="selectAll" onclick="toggleSelectAll()">
+                        </th>
+                        <th>时间</th>
+                        <th>车牌号</th>
+                        <th>颜色</th>
+                        <th>置信度</th>
+                        <th>人工复核</th>
+                        <th>静止时长</th>
+                        <th>来源设备</th>
+                        <th>抓拍图</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for event in page_obj %}
+                    <tr>
+                        <td class="ps-3">
+                            <input class="form-check-input row-checkbox" type="checkbox" value="{{ event.id }}">
+                        </td>
+                        <td class="text-muted small">{{ event.timestamp|date:"Y-m-d H:i:s" }}</td>
+                        <td><span class="badge bg-primary fs-6 font-monospace">{{ event.plate_number }}</span></td>
+                        <td>{{ event.car_color }}</td>
+                        <td>
+                            {% if event.confidence >= 0.9 %}
+                                <span class="text-success fw-bold">{{ event.confidence|stringformat:".2f" }}</span>
+                            {% elif event.confidence >= 0.7 %}
+                                <span class="text-warning fw-bold">{{ event.confidence|stringformat:".2f" }}</span>
+                            {% else %}
+                                <span class="text-danger fw-bold">{{ event.confidence|stringformat:".2f" }}</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <div class="btn-group btn-group-sm" role="group">
+                                <button type="button" 
+                                        class="btn {% if event.is_correct == True %}btn-success{% else %}btn-outline-success{% endif %}"
+                                        onclick="markRecognition({{ event.id }}, true, this)"
+                                        title="标记为正确">
+                                    <i class="bi bi-check-lg"></i>
+                                </button>
+                                <button type="button" 
+                                        class="btn {% if event.is_correct == False %}btn-danger{% else %}btn-outline-danger{% endif %}"
+                                        onclick="markRecognition({{ event.id }}, false, this)"
+                                        title="标记为误报">
+                                    <i class="bi bi-x-lg"></i>
+                                </button>
+                            </div>
+                        </td>
+                        <td class="font-monospace">{{ event.static_duration|floatformat:1 }}s</td>
+                        <td class="small">{{ event.camera.name|default:"-" }}</td>
+                        <td>
+                            {% if event.snapshot_path %}
+                            <button type="button" class="btn btn-sm btn-outline-primary" 
+                                    data-url="/media/{{ event.snapshot_path }}"
+                                    data-plate="{{ event.plate_number }}"
+                                    data-time="{{ event.timestamp|date:'Y-m-d H:i:s' }}"
+                                    data-camera="{{ event.camera.name|default:'Unknown' }}"
+                                    data-conf="{{ event.confidence|stringformat:'.2f' }}"
+                                    data-static="{{ event.static_duration|floatformat:1 }}"
+                                    onclick="showSnapshot(this)">
+                                <i class="bi bi-eye"></i> 查看
+                            </button>
+                            {% else %}
+                            <span class="badge bg-secondary-subtle text-secondary border border-secondary">无抓拍</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="9" class="text-center text-muted py-5">
+                            <div class="mb-3"><i class="bi bi-inbox display-4 text-secondary opacity-50"></i></div>
+                            <p class="mb-0">暂无符合条件的记录</p>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    
+    <!-- 分页 -->
+    {% if page_obj.has_other_pages %}
+    <div class="card-footer bg-white py-3">
+        <nav aria-label="Page navigation">
+            <ul class="pagination justify-content-center mb-0">
+                {% if page_obj.has_previous %}
+                <li class="page-item">
+                    <a class="page-link" href="?page={{ page_obj.previous_page_number }}&{{ request.GET.urlencode|cut:'page=' }}">上一页</a>
+                </li>
+                {% else %}
+                <li class="page-item disabled"><span class="page-link">上一页</span></li>
+                {% endif %}
+
+                <li class="page-item disabled">
+                    <span class="page-link text-muted border-0">第 {{ page_obj.number }} / {{ page_obj.paginator.num_pages }} 页</span>
+                </li>
+
+                {% if page_obj.has_next %}
+                <li class="page-item">
+                    <a class="page-link" href="?page={{ page_obj.next_page_number }}&{{ request.GET.urlencode|cut:'page=' }}">下一页</a>
+                </li>
+                {% else %}
+                <li class="page-item disabled"><span class="page-link">下一页</span></li>
+                {% endif %}
+            </ul>
+        </nav>
+    </div>
+    {% endif %}
+</div>
+
+<!-- 抓拍预览模态框 -->
+<div class="modal fade" id="snapshotModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">详情 - <span id="snapshotPlate" class="badge bg-primary font-monospace"></span></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body p-0">
+                <div class="text-center bg-dark">
+                    <img src="" id="snapshotImage" class="img-fluid" style="max-height: 60vh;" alt="抓拍图片">
+                </div>
+                <div class="p-3 bg-light">
+                    <div class="row g-3">
+                        <div class="col-6 col-md-3">
+                            <div class="text-muted small text-uppercase">来源设备</div>
+                            <div class="fw-bold text-dark" id="detailCamera"></div>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <div class="text-muted small text-uppercase">识别时间</div>
+                            <div class="fw-bold text-dark" id="detailTime"></div>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <div class="text-muted small text-uppercase">置信度</div>
+                            <div class="fw-bold text-dark" id="detailConf"></div>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <div class="text-muted small text-uppercase">静止时长</div>
+                            <div class="fw-bold text-danger" id="detailStatic"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    function toggleSelectAll() {
+        const selectAll = document.getElementById('selectAll');
+        const checkboxes = document.querySelectorAll('.row-checkbox');
+        checkboxes.forEach(cb => cb.checked = selectAll.checked);
+    }
+
+    function getSelectedIds() {
+        const checkboxes = document.querySelectorAll('.row-checkbox:checked');
+        return Array.from(checkboxes).map(cb => cb.value);
+    }
+
+    function batchExportCSV() {
+        const ids = getSelectedIds();
+        if (ids.length === 0) {
+            alert('请先选择要导出的记录');
+            return;
+        }
+        window.location.href = "{% url 'export_history_csv' %}?ids=" + ids.join(',');
+    }
+
+    function batchDownloadPhotos() {
+        const ids = getSelectedIds();
+        if (ids.length === 0) {
+            // 如果没选，提示是否下载全部筛选结果（前500条）
+            if(confirm('未选择记录，是否下载当前筛选条件下的照片（限前500条）？')) {
+                window.location.href = "{% url 'download_photos_zip' %}?{{ request.GET.urlencode }}";
+            }
+            return;
+        }
+        window.location.href = "{% url 'download_photos_zip' %}?ids=" + ids.join(',');
+    }
+
+    function batchDelete() {
+        const ids = getSelectedIds();
+        if (ids.length === 0) {
+            alert('请先选择要删除的记录');
+            return;
+        }
+        if (!confirm(`确定要删除选中的 ${ids.length} 条记录吗？\n此操作不可恢复！`)) {
+            return;
+        }
+        
+        fetch("{% url 'delete_batch_events' %}", {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': '{{ csrf_token }}'
+            },
+            body: JSON.stringify({ids: ids})
+        })
+        .then(r => r.json())
+        .then(d => {
+            if(d.status === 'success') {
+                alert(`成功删除 ${d.count} 条记录`);
+                window.location.reload();
+            } else {
+                alert('删除失败: ' + d.message);
+            }
+        })
+        .catch(e => {
+            console.error(e);
+            alert('请求失败');
+        });
+    }
+
+    function batchReRecognize() {
+        const ids = getSelectedIds();
+        if (ids.length === 0) {
+            alert('请先选择要重识别的记录');
+            return;
+        }
+        
+        if (!confirm(`确定要对选中的 ${ids.length} 条记录进行重识别吗？\n这将重新加载照片并运行识别算法，可能需要一些时间。`)) return;
+        
+        // Show loading
+        const btn = document.querySelector('button[onclick="batchReRecognize()"]');
+        const originalText = btn.innerHTML;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> 处理中...';
+        btn.disabled = true;
+        
+        fetch('/recognition/history/rerecognize_batch/', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': '{{ csrf_token }}'
+            },
+            body: JSON.stringify({ ids: ids })
+        })
+        .then(r => r.json())
+        .then(d => {
+            if(d.status === 'success') {
+                alert(`处理完成，成功更新 ${d.count} 条记录`);
+                window.location.reload();
+            } else {
+                alert('处理失败: ' + d.message);
+            }
+        })
+        .catch(e => {
+            console.error(e);
+            alert('请求失败');
+        })
+        .finally(() => {
+            btn.innerHTML = originalText;
+            btn.disabled = false;
+        });
+    }
+
+    function showSnapshot(btn) {
+        const data = btn.dataset;
+        document.getElementById('snapshotImage').src = data.url;
+        document.getElementById('snapshotPlate').textContent = data.plate;
+        
+        // Fill details
+        document.getElementById('detailCamera').textContent = data.camera;
+        document.getElementById('detailTime').textContent = data.time;
+        document.getElementById('detailConf').textContent = data.conf;
+        document.getElementById('detailStatic').textContent = data.static + 's';
+        
+        new bootstrap.Modal(document.getElementById('snapshotModal')).show();
+    }
+
+    function markRecognition(id, isCorrect, btn) {
+        fetch(`/recognition/api/recognition/${id}/mark/`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': '{{ csrf_token }}'
+            },
+            body: JSON.stringify({ is_correct: isCorrect })
+        })
+        .then(response => response.json())
+        .then(data => {
+            if (data.status === 'success') {
+                // Update UI
+                const btnGroup = btn.parentElement;
+                const correctBtn = btnGroup.children[0];
+                const wrongBtn = btnGroup.children[1];
+                
+                if (isCorrect) {
+                    correctBtn.classList.remove('btn-outline-success');
+                    correctBtn.classList.add('btn-success');
+                    wrongBtn.classList.remove('btn-danger');
+                    wrongBtn.classList.add('btn-outline-danger');
+                } else {
+                    correctBtn.classList.remove('btn-success');
+                    correctBtn.classList.add('btn-outline-success');
+                    wrongBtn.classList.remove('btn-outline-danger');
+                    wrongBtn.classList.add('btn-danger');
+                }
+            } else {
+                alert('标记失败: ' + data.message);
+            }
+        })
+        .catch(error => {
+            console.error('Error:', error);
+            alert('标记请求失败');
+        });
+    }
+</script>
+{% endblock %}

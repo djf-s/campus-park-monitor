@@ -1,0 +1,21 @@
+# Web Framework
+Django>=4.2
+django-bootstrap5
+
+# Database
+pymysql
+
+# Computer Vision & AI
+opencv-python
+torch
+torchvision
+pillow
+numpy
+pandas
+scipy
+thop
+tqdm
+pyyaml
+requests
+matplotlib
+seaborn

@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+
+{% block content %}
+<!-- Page Header -->
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <div>
+        <h4 class="mb-1"><i class="bi bi-pencil-square me-2 text-primary"></i>{{ title }}</h4>
+        <p class="text-muted mb-0">配置告警规则，设定重点车辆和静止超时阈值</p>
+    </div>
+</div>
+
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <div class="card shadow-sm border-0">
+            <div class="card-header bg-white py-3">
+                <h5 class="card-title mb-0 text-primary">规则详情</h5>
+            </div>
+            <div class="card-body p-4">
+                <form method="post" id="ruleForm">
+                    {% csrf_token %}
+                    
+                    <!-- 1. 规则名称 -->
+                    <div class="mb-4">
+                        <label for="id_name" class="form-label fw-bold small">规则名称</label>
+                        <input type="text" name="name" class="form-control" id="id_name" required 
+                               value="{{ form.name.value|default:'' }}" placeholder="例如：重点车辆监控-京A88888">
+                        {% if form.name.errors %}
+                        <div class="text-danger small mt-1">{{ form.name.errors }}</div>
+                        {% endif %}
+                    </div>
+
+                    <!-- 2. 规则类型 (前端交互用) -->
+                    <div class="mb-4">
+                        <label for="ui_rule_type" class="form-label fw-bold small">规则类型</label>
+                        <div class="input-group">
+                            <span class="input-group-text bg-light"><i class="bi bi-gear"></i></span>
+                            <select class="form-select" id="ui_rule_type">
+                                <option value="plate">重点车牌监控</option>
+                                <option value="static_global">静止超时 (全局配置)</option>
+                                <option value="static_specific">静止超时 (特定车辆)</option>
+                            </select>
+                        </div>
+                        <div class="form-text mt-2 text-muted" id="typeHelpText">
+                            <i class="bi bi-info-circle me-1"></i>监控特定车牌，当识别到该车牌时触发告警。
+                        </div>
+                    </div>
+
+                    <!-- 3. 动态输入区域 -->
+                    <div class="p-3 bg-light rounded-3 mb-4 border">
+                        <!-- 车牌号输入 -->
+                        <div class="mb-3" id="input_group_plate">
+                            <label for="input_plate" class="form-label fw-bold small">目标车牌号</label>
+                            <input type="text" class="form-control" id="input_plate" placeholder="例如：京A88888">
+                        </div>
+
+                        <!-- 时长输入 -->
+                        <div class="mb-0" id="input_group_seconds" style="display:none;">
+                            <label for="input_seconds" class="form-label fw-bold small">静止阈值 (秒)</label>
+                            <div class="input-group">
+                                <input type="number" class="form-control" id="input_seconds" placeholder="例如：60">
+                                <span class="input-group-text">秒</span>
+                            </div>
+                            <div class="form-text mt-1">车辆静止超过该时间将触发告警</div>
+                        </div>
+                    </div>
+
+                    <!-- 4. 启用状态 -->
+                    <div class="mb-4">
+                        <div class="form-check form-switch">
+                            <input type="checkbox" name="is_active" class="form-check-input" id="id_is_active" checked>
+                            <label class="form-check-label fw-bold" for="id_is_active">立即启用此规则</label>
+                        </div>
+                    </div>
+
+                    <!-- 隐藏字段: 用于提交给后端 -->
+                    <input type="hidden" name="rule_type" id="hidden_rule_type">
+                    <input type="hidden" name="content" id="hidden_content">
+
+                    <div class="d-flex justify-content-end gap-2 border-top pt-4">
+                        <a href="{% url 'rule_list' %}" class="btn btn-outline-secondary px-4">取消</a>
+                        <button type="button" class="btn btn-primary px-4" onclick="submitRuleForm()">
+                            <i class="bi bi-save me-1"></i>保存规则
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    document.addEventListener('DOMContentLoaded', function() {
+        const uiTypeSelect = document.getElementById('ui_rule_type');
+        const plateGroup = document.getElementById('input_group_plate');
+        const secondsGroup = document.getElementById('input_group_seconds');
+        const helpText = document.getElementById('typeHelpText');
+        
+        // 预填充逻辑 (如果是编辑模式)
+        const initialType = "{{ form.rule_type.value|default:'plate' }}";
+        const initialContent = "{{ form.content.value|default:'' }}";
+        
+        if (initialType === 'plate') {
+            uiTypeSelect.value = 'plate';
+            document.getElementById('input_plate').value = initialContent;
+        } else if (initialType === 'static') {
+            if (initialContent.includes(':')) {
+                uiTypeSelect.value = 'static_specific';
+                const parts = initialContent.split(':');
+                document.getElementById('input_plate').value = parts[0];
+                document.getElementById('input_seconds').value = parts[1];
+            } else {
+                uiTypeSelect.value = 'static_global';
+                document.getElementById('input_seconds').value = initialContent;
+            }
+        }
+        
+        // 初始化显示状态
+        updateInputs();
+        
+        // 监听变化
+        uiTypeSelect.addEventListener('change', updateInputs);
+        
+        function updateInputs() {
+            const type = uiTypeSelect.value;
+            
+            if (type === 'plate') {
+                plateGroup.style.display = 'block';
+                secondsGroup.style.display = 'none';
+                helpText.innerHTML = '<i class="bi bi-info-circle me-1"></i>监控特定车牌，当识别到该车牌时触发告警。';
+            } else if (type === 'static_global') {
+                plateGroup.style.display = 'none';
+                secondsGroup.style.display = 'block';
+                helpText.innerHTML = '<i class="bi bi-info-circle me-1"></i>任何车辆静止超过设定时间都会触发告警。';
+            } else if (type === 'static_specific') {
+                plateGroup.style.display = 'block';
+                secondsGroup.style.display = 'block';
+                helpText.innerHTML = '<i class="bi bi-info-circle me-1"></i>仅当指定车牌的车辆静止超过设定时间才触发告警。';
+            }
+        }
+    });
+
+    function submitRuleForm() {
+        const form = document.getElementById('ruleForm');
+        const uiType = document.getElementById('ui_rule_type').value;
+        const plateVal = document.getElementById('input_plate').value.trim();
+        const secondsVal = document.getElementById('input_seconds').value.trim();
+        
+        const hiddenType = document.getElementById('hidden_rule_type');
+        const hiddenContent = document.getElementById('hidden_content');
+        
+        // 验证与组装
+        if (uiType === 'plate') {
+            if (!plateVal) return alert('请输入车牌号');
+            hiddenType.value = 'plate';
+            hiddenContent.value = plateVal;
+        } 
+        else if (uiType === 'static_global') {
+            if (!secondsVal) return alert('请输入秒数');
+            hiddenType.value = 'static';
+            hiddenContent.value = secondsVal;
+        } 
+        else if (uiType === 'static_specific') {
+            if (!plateVal || !secondsVal) return alert('请完整输入车牌号和秒数');
+            hiddenType.value = 'static';
+            hiddenContent.value = `${plateVal}:${secondsVal}`;
+        }
+        
+        form.submit();
+    }
+</script>
+{% endblock %}

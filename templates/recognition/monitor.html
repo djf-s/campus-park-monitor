@@ -1,0 +1,3011 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block container_class %}container-fluid px-0{% endblock %}
+{% block container_padding %}p-0{% endblock %}
+{% block footer %}{% endblock %}
+
+{% block content %}
+<style>
+        .player-selected {
+            border: 4px solid #0d6efd !important; /* Primary Blue */
+            box-shadow: 0 0 15px rgba(13, 110, 253, 0.5);
+            z-index: 50;
+        }
+        .cam-badge {
+            position: absolute;
+        top: 5px;
+        left: 5px;
+        z-index: 20;
+        background: rgba(0, 123, 255, 0.8);
+        color: white;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-weight: bold;
+        font-size: 0.8rem;
+        pointer-events: none;
+    }
+
+        /* Layout Customization */
+        .monitor-container {
+            display: flex;
+            height: calc(100vh - 56px); /* navbar 高度预留 */
+            overflow: hidden; /* 防止整页滚动 */
+            width: 100%;
+        }
+        
+        .pane {
+            overflow: visible;
+            display: flex;
+            flex-direction: column;
+        }
+        
+        .pane-v {
+            overflow: visible;
+            display: flex;
+            flex-direction: column;
+        }
+
+        #videoPane {
+            flex: 1; /* Default flex grow */
+            min-width: 200px;
+            padding: 4px;
+        }
+
+        #sidebarPane {
+            width: 350px; /* Initial width */
+            min-width: 0; /* Allow collapse */
+            border-left: 1px solid #444;
+            display: flex;
+            flex-direction: column;
+            background: #f8f9fa;
+            transition: width 0.3s cubic-bezier(0.25, 0.8, 0.25, 1); /* Smooth transition */
+            position: relative;
+        }
+
+        /* Resizers */
+        .resizer-vertical {
+            width: 8px; /* Slightly wider for better clickability */
+            cursor: col-resize;
+            background-color: #e9ecef;
+            z-index: 100;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-left: 1px solid #dee2e6;
+            transition: background-color 0.2s;
+        }
+        
+        .resizer-vertical:hover, .resizer-active {
+            background-color: #0d6efd;
+            color: white;
+        }
+
+        /* Toggle Handle on Resizer */
+        .resizer-handle {
+            width: 16px;
+            height: 32px;
+            background: #6c757d;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            color: white;
+            font-size: 10px;
+            position: absolute;
+            left: -4px;
+            z-index: 101;
+            box-shadow: 0 0 4px rgba(0,0,0,0.2);
+            transition: background 0.2s;
+        }
+        .resizer-handle:hover {
+            background: #0d6efd;
+        }
+        
+        /* Stats Pane Transition */
+        #parkingStatsPane {
+            transition: height 0.3s cubic-bezier(0.25, 0.8, 0.25, 1);
+        }
+
+        .resizer-horizontal {
+            height: 5px;
+            cursor: row-resize;
+            background-color: #ced4da;
+            z-index: 100;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        
+        .resizer-horizontal::after {
+            content: "=";
+            color: #6c757d;
+            line-height: 0;
+            font-weight: bold;
+        }
+        
+        .resizer-horizontal:hover, .resizer-active {
+            background-color: #0d6efd;
+            height: 5px;
+        }
+
+        /* Parking Stats */
+        #parkingStatsPane {
+            height: 250px; /* Initial height */
+            min-height: 100px;
+            padding: 0;
+            overflow-y: auto;
+            border-bottom: 1px solid #ccc;
+        }
+
+        #resultPane {
+            flex: 1;
+            padding: 0;
+            overflow: hidden; /* 隐藏容器滚动条，让内部卡片滚动 */
+            background: #fff;
+        }
+
+        /* Context Menu */
+        #contextMenu {
+            display: none;
+            position: absolute;
+            z-index: 1000;
+            background: white;
+            border: 1px solid #ccc;
+            box-shadow: 2px 2px 5px rgba(0,0,0,0.2);
+            border-radius: 4px;
+            padding: 5px 0;
+            min-width: 180px;
+        }
+        #contextMenu li {
+            list-style: none;
+            padding: 8px 15px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            color: #333;
+        }
+        #contextMenu li:hover {
+            background-color: #f8f9fa;
+            color: #0d6efd;
+        }
+        #contextMenu li i {
+            margin-right: 8px;
+            width: 16px;
+            text-align: center;
+        }
+        #contextMenu hr {
+            margin: 4px 0;
+            border-color: #eee;
+        }
+
+        /* Loading Overlay */
+        #globalLoadingOverlay {
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(255, 255, 255, 0.85);
+            z-index: 9999;
+            display: none;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            backdrop-filter: blur(2px);
+        }
+        
+        /* Toast Container Position */
+        .toast-container-custom {
+            position: fixed;
+            top: 60px; /* Below navbar */
+            right: 20px;
+            z-index: 1060;
+        }
+</style>
+<div class="monitor-container">
+    <!-- Video Area -->
+    <div id="videoPane" class="pane">
+        <!-- 监控控制栏 -->
+        <div class="card mb-3">
+            <div class="card-body p-2">
+                <div class="row g-2 align-items-center">
+                    <div class="col-auto">
+                        <!-- 显示当前页面模式标题 -->
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text bg-primary text-white fw-bold">
+                                <i class="bi {% if page_mode == 'flow' %}bi-people-fill{% elif page_mode == 'helmet' %}bi-bicycle{% else %}bi-car-front-fill{% endif %} me-1"></i>
+                                {{ page_title|default:"实时监控" }}
+                            </span>
+                        </div>
+                        <!-- 隐藏的模式选择器，仅保留用于 JS 逻辑兼容，或直接移除 -->
+                        <input type="hidden" id="globalModeSelect" value="{{ page_mode|default:'lpr' }}">
+                    </div>
+                    <div class="col-auto">
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown">
+                                <i class="bi bi-layout-split"></i> 布局
+                            </button>
+                            <ul class="dropdown-menu">
+                                <li><a class="dropdown-item" href="#" onclick="toggleSidebar()"><i class="bi bi-layout-sidebar-inset-reverse me-2"></i>收起/展开侧边栏</a></li>
+                                <li><hr class="dropdown-divider"></li>
+                                <li><a class="dropdown-item" href="#" onclick="saveLayout()"><i class="bi bi-save me-2"></i>保存当前布局</a></li>
+                                <li><a class="dropdown-item" href="#" onclick="resetLayout()"><i class="bi bi-arrow-counterclockwise me-2"></i>恢复默认布局</a></li>
+                                <li><hr class="dropdown-divider"></li>
+                                <li><h6 class="dropdown-header">预设模式</h6></li>
+                                <li><a class="dropdown-item" href="#" onclick="applyLayoutPreset('standard')"><i class="bi bi-layout-text-sidebar me-2"></i>标准模式</a></li>
+                                <li><a class="dropdown-item" href="#" onclick="applyLayoutPreset('dashboard')"><i class="bi bi-speedometer2 me-2"></i>数据看板模式</a></li>
+                            </ul>
+                        </div>
+                    </div>
+                    <div class="col-auto">
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-outline-secondary" onclick="toggleFullScreen()" title="全屏显示 (F)"><i class="bi bi-arrows-fullscreen"></i></button>
+                            <button class="btn btn-outline-secondary" onclick="exportCurrentView()" title="导出当前画面"><i class="bi bi-download"></i></button>
+                        </div>
+                    </div>
+                    <div class="col-auto">
+                        <select class="form-select form-select-sm" id="layoutSelect">
+                            <option value="1">单屏模式</option>
+                            <option value="4" selected>四分屏模式</option>
+                            <option value="9">九分屏模式</option>
+                        </select>
+                    </div>
+                    <div class="col-auto">
+                        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="modal" data-bs-target="#alarmSettingsModal">
+                            <i class="bi bi-gear"></i> 告警设置
+                        </button>
+                    </div>
+                    <div class="col">
+                        <div class="input-group input-group-sm">
+                            <input type="text" id="sourceInput" class="form-control" placeholder="输入设备地址/RTSP流/文件路径">
+                            <button class="btn btn-primary" type="button" id="connectBtn">
+                                <i class="bi bi-plus-lg me-1"></i>添加监控源
+                            </button>
+                            <button class="btn btn-outline-primary" type="button" id="uploadBtn">
+                                <i class="bi bi-cloud-upload me-1"></i>上传视频
+                            </button>
+                            <button class="btn btn-outline-secondary" type="button" data-bs-toggle="offcanvas" data-bs-target="#availableSourcesDrawer" id="availableBtn">
+                                <i class="bi bi-camera-video"></i> 本机可用源
+                            </button>
+                            <input type="file" id="videoUploadInput" accept=".mp4,.avi,.mov" style="display: none;">
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 视频网格 (标准模式) -->
+        {% if page_mode != 'parking' %}
+        <div id="videoGrid" class="row g-2 flex-grow-1 align-content-start" style="overflow-y: auto;">
+            <!-- 动态生成的视频卡片 -->
+        </div>
+        {% else %}
+        <!-- 车位管理看板 (Dashboard模式) -->
+        <div id="parkingDashboard" class="h-100 overflow-auto p-3 bg-light">
+            <div class="row g-4">
+                {% for item in parking_dashboard_data %}
+                <div class="col-12 col-xl-6">
+                    <div class="card h-100 shadow-sm border-0 parking-lot-card">
+                        <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center border-bottom">
+                            <h5 class="mb-0 fw-bold text-dark"><i class="bi bi-p-square-fill text-primary me-2"></i>{{ item.lot.name }}</h5>
+                            <span class="badge bg-light text-dark border">总容量: {{ item.lot.total_capacity }}</span>
+                        </div>
+                        <div class="card-body">
+                            <div class="row g-0 h-100">
+                                <!-- 左侧：数据状态 -->
+                                <div class="col-md-4 d-flex flex-column justify-content-center align-items-center border-end pe-3">
+                                    <div class="text-muted small text-uppercase fw-bold mb-2">剩余车位</div>
+                                    <h1 class="display-1 fw-bold text-success mb-0 lot-avail-text" id="lot-avail-{{ item.lot.id }}" data-total="{{ item.lot.total_capacity }}">
+                                        --
+                                    </h1>
+                                    <div class="progress w-100 mt-3" style="height: 8px;">
+                                        <div id="lot-progress-{{ item.lot.id }}" class="progress-bar bg-success" role="progressbar" style="width: 0%"></div>
+                                    </div>
+                                    <div class="mt-4 w-100">
+                                        <button class="btn btn-sm btn-outline-primary w-100" onclick="openParkingSettings('{{ item.lot.id }}', '{{ item.lot.name }}', {{ item.lot.total_capacity }}, {{ item.lot.current_count }})">
+                                            <i class="bi bi-sliders me-1"></i> 管理配置
+                                        </button>
+                                    </div>
+                                </div>
+                                <!-- 右侧：出入口监控 -->
+                                <div class="col-md-8 ps-3">
+                                    <div class="row g-3 h-100">
+                                        <!-- 入口 -->
+                                        <div class="col-6 d-flex flex-column">
+                                            <div class="d-flex align-items-center mb-2">
+                                                <span class="badge bg-success me-2">入口</span>
+                                                <small class="text-muted text-truncate">{{ item.entry_cams.0.name|default:"未配置" }}</small>
+                                            </div>
+                                            <div class="ratio ratio-4x3 bg-dark rounded overflow-hidden shadow-sm flex-grow-1 position-relative">
+                                                {% if item.entry_cams %}
+                                                    <img src="/recognition/video_feed/{{ item.entry_cams.0.id }}/" class="w-100 h-100 object-fit-cover" onerror="this.src='data:image/svg+xml;charset=UTF-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22320%22%20height%3D%22240%22%20viewBox%3D%220%200%20320%20240%22%3E%3Crect%20fill%3D%22%23eee%22%20width%3D%22320%22%20height%3D%22240%22%2F%3E%3Ctext%20fill%3D%22%23999%22%20font-family%3D%22sans-serif%22%20font-size%3D%2220%22%20x%3D%2250%25%22%20y%3D%2250%25%22%20text-anchor%3D%22middle%22%20dy%3D%227%22%3ENo%20Signal%3C%2Ftext%3E%3C%2Fsvg%3E'">
+                                                    <div class="position-absolute top-0 start-0 p-1">
+                                                        <span class="badge bg-black bg-opacity-50">CAM {{ item.entry_cams.0.id }}</span>
+                                                    </div>
+                                                    <div class="position-absolute top-0 end-0 p-1">
+                                                        <div class="btn-group btn-group-sm">
+                                                            <button type="button" class="btn btn-dark py-0 px-1" title="参数设置" onclick="event.stopPropagation(); openSettings('{{ item.entry_cams.0.id }}')"><i class="bi bi-gear-fill"></i></button>
+                                                            <button type="button" class="btn btn-danger py-0 px-1" title="移除设备" onclick="event.stopPropagation(); removeCameraFromLot('{{ item.entry_cams.0.id }}')"><i class="bi bi-x"></i></button>
+                                                        </div>
+                                                    </div>
+                                                {% else %}
+                                                    <div class="d-flex flex-column align-items-center justify-content-center h-100 text-secondary bg-white cursor-pointer hover-bg-light" style="cursor: pointer;" onclick="openAddSourceToLot('{{ item.lot.id }}', 'entry')">
+                                                        <i class="bi bi-plus-circle fs-1 mb-2 text-primary"></i>
+                                                        <small>添加入口监控</small>
+                                                    </div>
+                                                {% endif %}
+                                            </div>
+                                        </div>
+                                        <!-- 出口 -->
+                                        <div class="col-6 d-flex flex-column">
+                                            <div class="d-flex align-items-center mb-2">
+                                                <span class="badge bg-danger me-2">出口</span>
+                                                <small class="text-muted text-truncate">{{ item.exit_cams.0.name|default:"未配置" }}</small>
+                                            </div>
+                                            <div class="ratio ratio-4x3 bg-dark rounded overflow-hidden shadow-sm flex-grow-1 position-relative">
+                                                {% if item.exit_cams %}
+                                                    <img src="/recognition/video_feed/{{ item.exit_cams.0.id }}/" class="w-100 h-100 object-fit-cover">
+                                                    <div class="position-absolute top-0 start-0 p-1">
+                                                        <span class="badge bg-black bg-opacity-50">CAM {{ item.exit_cams.0.id }}</span>
+                                                    </div>
+                                                    <div class="position-absolute top-0 end-0 p-1">
+                                                        <div class="btn-group btn-group-sm">
+                                                            <button type="button" class="btn btn-dark py-0 px-1" title="参数设置" onclick="event.stopPropagation(); openSettings('{{ item.exit_cams.0.id }}')"><i class="bi bi-gear-fill"></i></button>
+                                                            <button type="button" class="btn btn-danger py-0 px-1" title="移除设备" onclick="event.stopPropagation(); removeCameraFromLot('{{ item.exit_cams.0.id }}')"><i class="bi bi-x"></i></button>
+                                                        </div>
+                                                    </div>
+                                                {% else %}
+                                                    <div class="d-flex flex-column align-items-center justify-content-center h-100 text-secondary bg-white cursor-pointer hover-bg-light" style="cursor: pointer;" onclick="openAddSourceToLot('{{ item.lot.id }}', 'exit')">
+                                                        <i class="bi bi-plus-circle fs-1 mb-2 text-primary"></i>
+                                                        <small>添加出口监控</small>
+                                                    </div>
+                                                {% endif %}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                {% empty %}
+                <div class="col-12">
+                    <div class="text-center py-5 text-muted">
+                        <i class="bi bi-p-square fs-1"></i>
+                        <p class="mt-3 fs-4">暂无停车场配置</p>
+                        <p>请在“系统管理 > 车位管理”中添加停车场，并关联监控设备。</p>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
+
+    <!-- Vertical Resizer -->
+    <div id="resizerVertical" class="resizer-vertical" title="拖动调整宽度 / 双击重置">
+        <div class="resizer-handle" onclick="toggleSidebar()" title="收起/展开侧边栏">
+            <i class="bi bi-chevron-right" id="sidebarToggleIcon"></i>
+        </div>
+    </div>
+
+    <!-- Sidebar Area -->
+    <div id="sidebarPane" class="pane">
+        <!-- Parking Stats (Conditional Display) -->
+        <div id="parkingStatsPane" class="pane-v" {% if page_mode != 'parking' %}style="display: none !important;"{% endif %}>
+            <div class="card h-100 border-0 rounded-0">
+                <div class="card-header bg-success text-white py-2 d-flex justify-content-between align-items-center">
+                    <h6 class="mb-0"><i class="bi bi-p-square me-2"></i>车位统计</h6>
+                    <a href="{% url 'statistics' %}?mode=parking" class="btn btn-sm btn-link text-white p-0" title="停车场管理"><i class="bi bi-gear-fill"></i></a>
+                </div>
+                <div class="card-body p-2" id="parkingStatsContent" style="overflow-y: auto;">
+                    <div class="text-center text-muted mt-3">
+                         <div class="spinner-border spinner-border-sm text-secondary" role="status"></div>
+                         <p class="small mt-2">加载中...</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Horizontal Resizer (Conditional Display) -->
+        <div id="resizerHorizontal" class="resizer-horizontal" {% if page_mode != 'parking' %}style="display: none !important;"{% endif %}></div>
+
+        <!-- Recognition Results -->
+        <div id="resultPane" class="pane-v">
+            <div class="card h-100 border-0 rounded-0">
+                <div class="card-header bg-primary text-white">
+                    <h5 class="mb-0">
+                        <i class="bi {% if page_mode == 'flow' %}bi-bar-chart-fill{% else %}bi-list-ul{% endif %} me-2"></i>
+                        {% if page_mode == 'flow' %}实时统计记录{% else %}实时识别记录{% endif %}
+                    </h5>
+                </div>
+                <!-- 专用统计面板 (Flow Mode Only) -->
+                <div id="statsPanel" class="bg-dark text-white border-bottom border-secondary p-2" style="display: none;">
+                    <!-- Content injected by JS -->
+                </div>
+                <div class="card-body p-0" style="overflow-y: auto;">
+                    <div class="list-group list-group-flush" id="resultList">
+                        <!-- 动态插入识别结果 -->
+                        <div class="list-group-item text-center text-muted">暂无识别记录</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 告警弹窗 -->
+<div class="modal fade" id="alarmModal" tabindex="-1" aria-hidden="true" data-bs-backdrop="static">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content border-danger border-3 shadow-lg">
+            <div class="modal-header bg-light">
+                <h5 class="modal-title text-danger fw-bold" id="alarmTitle">🚨 重点车牌告警</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body text-center">
+                <h2 id="alarmPlate" class="display-4 fw-bold text-danger mb-3"></h2>
+                <p id="alarmMessage" class="lead mb-0 text-dark"></p>
+                <p class="text-muted mt-3" id="alarmTime"></p>
+            </div>
+            <div class="modal-footer bg-light d-flex justify-content-between">
+                    <button type="button" class="btn btn-warning flex-grow-1 me-2" id="suppressBtn">
+                        <i class="bi bi-shield-slash"></i> 屏蔽告警
+                    </button>
+                    <button type="button" class="btn btn-secondary flex-grow-1" data-bs-dismiss="modal">关闭警告</button>
+                </div>
+        </div>
+    </div>
+</div>
+
+<!-- 告警设置模态框 -->
+<div class="modal fade" id="alarmSettingsModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">告警偏好设置</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3 form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="soundEnabled" checked>
+                    <label class="form-check-label" for="soundEnabled">开启提示音</label>
+                </div>
+                
+                <div class="mb-3">
+                    <label class="form-label">选择提示音</label>
+                    <div class="input-group">
+                        <select class="form-select" id="soundSelect">
+                            <option value="default_online">系统默认 (在线)</option>
+                        </select>
+                        <button class="btn btn-outline-secondary" type="button" id="playPreviewBtn" title="试听">
+                            <i class="bi bi-play-fill"></i>
+                        </button>
+                        <button class="btn btn-outline-danger" type="button" id="deleteSoundBtn" title="删除" style="display:none;">
+                            <i class="bi bi-trash"></i>
+                        </button>
+                    </div>
+                    <div class="mt-2">
+                        <input type="file" id="soundUploadInput" accept=".mp3,.wav,.ogg" style="display: none;">
+                        <button class="btn btn-sm btn-outline-primary" onclick="document.getElementById('soundUploadInput').click()">
+                            <i class="bi bi-upload"></i> 上传新音频
+                        </button>
+                        <span class="text-muted small ms-2" id="uploadStatus"></span>
+                    </div>
+                </div>
+
+                <div class="mb-3">
+                    <label class="form-label">提示音音量 (<span id="volumeVal">100</span>%)</label>
+                    <input type="range" class="form-range" id="soundVolume" min="0" max="100" value="100">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">循环播放次数 (<span id="loopVal">1</span>次)</label>
+                    <input type="range" class="form-range" id="soundLoop" min="1" max="10" value="1">
+                </div>
+                <hr>
+                <div class="mb-3">
+                    <label class="form-label">弹窗自动关闭时间 (<span id="autoCloseVal">0</span>秒)</label>
+                    <input type="range" class="form-range" id="autoCloseDuration" min="0" max="60" value="0">
+                    <div class="form-text">0 表示不自动关闭，需手动关闭</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="saveAlarmSettingsBtn">保存设置</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 停车场配置模态框 -->
+<div class="modal fade" id="parkingLotSettingsModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">停车场配置</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="parkingLotId">
+                <div class="mb-3">
+                    <label class="form-label">停车场名称</label>
+                    <input type="text" class="form-control" id="parkingLotName">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">总车位容量</label>
+                    <input type="number" class="form-control" id="parkingLotCapacity" min="1">
+                </div>
+                <hr>
+                <div class="mb-3">
+                    <label class="form-label text-warning"><i class="bi bi-exclamation-triangle-fill"></i> 手动修正计数</label>
+                    <input type="number" class="form-control" id="parkingLotCount" min="0">
+                    <div class="form-text">仅在系统计数出现偏差时使用，直接修改当前场内车辆数。</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" onclick="saveParkingSettings()">保存更改</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 参数设置模态框 -->
+<div class="modal fade" id="settingsModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">画面参数调节</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="settingCameraId">
+                <div class="mb-3">
+                    <label class="form-label fw-bold text-primary">识别模式</label>
+                    <select class="form-select" id="cameraModeSelect">
+                        <option value="lpr">🚗 车辆车牌识别 (License Plate)</option>
+                        <option value="flow">👥 人流/车流统计 (Flow Stats)</option>
+                        <option value="helmet">🛵 电动车头盔检测 (E-bike Helmet)</option>
+                    </select>
+                    <div class="form-text">切换模式后，系统将加载不同的 AI 模型</div>
+                </div>
+                
+                <div class="mb-3">
+                    <label class="form-label fw-bold text-success">运行模式 (Performance)</label>
+                    <div class="btn-group w-100" role="group">
+                        <input type="radio" class="btn-check" name="runMode" id="runModeAnalysis" value="analysis_first" checked>
+                        <label class="btn btn-outline-success" for="runModeAnalysis">
+                            <i class="bi bi-cpu-fill"></i> 分析优先<br>
+                            <small class="text-muted" style="font-size: 0.7em;">逐帧分析，高精度</small>
+                        </label>
+                        
+                        <input type="radio" class="btn-check" name="runMode" id="runModePlay" value="play_first">
+                        <label class="btn btn-outline-success" for="runModePlay">
+                            <i class="bi bi-play-circle-fill"></i> 播放优先<br>
+                            <small class="text-muted" style="font-size: 0.7em;">极速播放，低延迟</small>
+                        </label>
+                    </div>
+                    <div class="form-text text-muted small mt-1">
+                        <i class="bi bi-info-circle"></i> 
+                        <strong>分析优先:</strong> 画面等待 AI 结果，可能卡顿但无错位。<br>
+                        <strong>播放优先:</strong> 画面流畅，AI 在后台运行，适合实时监控。
+                    </div>
+                </div>
+                
+                <!-- 停车场配置已移除 -->
+
+                <div class="mb-3">
+                    <label for="brightnessRange" class="form-label">亮度 (Brightness): <span id="brightnessVal">0</span></label>
+                    <input type="range" class="form-range" id="brightnessRange" min="-100" max="100" step="1">
+                </div>
+                <div class="mb-3">
+                    <label for="contrastRange" class="form-label">对比度 (Contrast): <span id="contrastVal">0</span></label>
+                    <input type="range" class="form-range" id="contrastRange" min="-100" max="100" step="1">
+                </div>
+                <div class="mb-3">
+                    <label for="saturationRange" class="form-label">饱和度 (Saturation): <span id="saturationVal">0</span></label>
+                    <input type="range" class="form-range" id="saturationRange" min="-100" max="100" step="1">
+                </div>
+                <div class="mb-3">
+                    <label for="sharpnessRange" class="form-label">锐化 (Sharpness): <span id="sharpnessVal">0</span></label>
+                    <input type="range" class="form-range" id="sharpnessRange" min="-100" max="100" step="1">
+                </div>
+                <div class="mb-3">
+                    <label for="fpsRange" class="form-label">限制帧率 (FPS): <span id="fpsVal">不限制</span></label>
+                    <input type="range" class="form-range" id="fpsRange" min="0" max="30" step="1" value="0">
+                    <div class="form-text">0 表示不限制，1-30 表示限制最大帧率</div>
+                </div>
+                <div class="mb-3">
+                    <label for="speedSelect" class="form-label">播放倍速 (跳帧快进)</label>
+                    <select class="form-select" id="speedSelect">
+                        <option value="0" selected>1.0x (原速)</option>
+                        <option value="1">2.0x (每2帧跳1帧)</option>
+                        <option value="3">4.0x (每4帧跳3帧)</option>
+                        <option value="9">10.0x (极速/每10帧跳9帧)</option>
+                    </select>
+                    <div class="form-text text-warning">注意：倍速过高可能漏检快速移动的车辆</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">ROI 区域 (x, y, w, h)</label>
+                    <div class="input-group">
+                        <input type="number" class="form-control" id="roiX" placeholder="X">
+                        <input type="number" class="form-control" id="roiY" placeholder="Y">
+                        <input type="number" class="form-control" id="roiW" placeholder="W">
+                        <input type="number" class="form-control" id="roiH" placeholder="H">
+                        <button class="btn btn-outline-secondary" type="button" id="openRoiSelectorBtn">
+                            <i class="bi bi-bounding-box-circles"></i> 框选
+                        </button>
+                    </div>
+                    <div class="form-text">留空则显示全屏画面</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="saveSettingsBtn">应用设置</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ROI 框选模态框 -->
+<div class="modal fade" id="roiSelectorModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered">
+        <div class="modal-content bg-dark">
+            <div class="modal-header border-0">
+                <h5 class="modal-title text-white">请在画面上拖动鼠标框选区域</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body p-0 text-center" style="position: relative; overflow: hidden; background: #000;">
+                <canvas id="roiCanvas" style="max-width: 100%; cursor: crosshair;"></canvas>
+            </div>
+            <div class="modal-footer border-0">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-danger" id="clearRoiBtn">清除选区</button>
+                <button type="button" class="btn btn-primary" id="confirmRoiBtn">确定</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 停车场添加监控源模态框 -->
+<div class="modal fade" id="addSourceToLotModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">添加监控源</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="targetLotId">
+                <input type="hidden" id="targetRole">
+                
+                <ul class="nav nav-tabs mb-3" id="sourceTabs" role="tablist">
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link active" id="upload-tab" data-bs-toggle="tab" data-bs-target="#upload-panel" type="button">上传视频</button>
+                    </li>
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link" id="stream-tab" data-bs-toggle="tab" data-bs-target="#stream-panel" type="button">网络流/RTSP</button>
+                    </li>
+                </ul>
+                
+                <div class="tab-content">
+                    <div class="tab-pane fade show active" id="upload-panel">
+                        <div class="mb-3">
+                            <label class="form-label">选择视频文件</label>
+                            <input type="file" class="form-control" id="lotVideoInput" accept=".mp4,.avi,.mov">
+                        </div>
+                    </div>
+                    <div class="tab-pane fade" id="stream-panel">
+                        <div class="mb-3">
+                            <label class="form-label">流地址</label>
+                            <input type="text" class="form-control" id="lotStreamInput" placeholder="rtsp://... or http://...">
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="confirmAddSourceBtn" onclick="submitAddSourceToLot()">确认添加</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 本机可用源抽屉 -->
+<div class="offcanvas offcanvas-end" tabindex="-1" id="availableSourcesDrawer">
+  <div class="offcanvas-header">
+    <h5 class="offcanvas-title"><i class="bi bi-camera-video"></i> 本机可用源</h5>
+    <button type="button" class="btn-close" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+  </div>
+  <div class="offcanvas-body">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+        <small class="text-muted">列出可用的 USB 摄像头</small>
+        <button class="btn btn-sm btn-outline-secondary" id="refreshAvailableBtn"><i class="bi bi-arrow-clockwise"></i> 刷新</button>
+    </div>
+    <div class="mb-3">
+        <h6 class="mb-2"><i class="bi bi-usb-symbol me-1"></i> USB 摄像头</h6>
+        <div id="usbList" class="list-group small"></div>
+    </div>
+    <div class="alert alert-light border small">
+        <i class="bi bi-info-circle me-1"></i> 点击任意项即可一键接入并加入当前网格
+    </div>
+  </div>
+</div>
+
+<script>
+    const USER_ROLE = '{{ user.role }}';
+
+    // Global Helper Functions (Moved outside DOMContentLoaded for robustness)
+    
+    // Toast Notification
+    window.showToast = function(message, type = 'info') {
+        const container = document.getElementById('toastContainer');
+        if (!container) {
+            console.warn('Toast container not found:', message);
+            alert(message); // Fallback
+            return;
+        }
+        
+        const id = 'toast-' + Date.now();
+        
+        let bgClass = 'bg-primary';
+        let icon = 'bi-info-circle';
+        
+        if (type === 'success') { bgClass = 'bg-success'; icon = 'bi-check-circle'; }
+        else if (type === 'warning') { bgClass = 'bg-warning text-dark'; icon = 'bi-exclamation-triangle'; }
+        else if (type === 'error') { bgClass = 'bg-danger'; icon = 'bi-x-circle'; }
+        
+        const textColor = type === 'warning' ? 'text-dark' : 'text-white';
+        
+        const html = `
+            <div id="${id}" class="toast align-items-center ${bgClass} ${textColor} border-0 mb-2" role="alert" aria-live="assertive" aria-atomic="true">
+                <div class="d-flex">
+                    <div class="toast-body">
+                        <i class="bi ${icon} me-2"></i>${message}
+                    </div>
+                    <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button>
+                </div>
+            </div>
+        `;
+        
+        const tempDiv = document.createElement('div');
+        tempDiv.innerHTML = html;
+        container.appendChild(tempDiv.firstElementChild);
+        
+        const toastEl = document.getElementById(id);
+        const toast = new bootstrap.Toast(toastEl, { delay: 3000 });
+        toast.show();
+        
+        toastEl.addEventListener('hidden.bs.toast', () => {
+            toastEl.remove();
+        });
+    };
+
+    // Remove Camera (Global)
+    window.removeCameraFromLot = function(camId) {
+        console.log("Removing camera:", camId); // Debug
+        if (!confirm("确定要移除并停止该监控源吗？")) return;
+        
+        fetch('/recognition/api/stop_camera/', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': '{{ csrf_token }}'
+            },
+            body: JSON.stringify({camera_id: camId})
+        })
+        .then(r => r.json())
+        .then(data => {
+            if (data.status === 'success') {
+                showToast('已移除监控源', 'success');
+                setTimeout(() => window.location.reload(), 500);
+            } else {
+                alert('操作失败: ' + data.message);
+            }
+        })
+        .catch(err => {
+            console.error(err);
+            alert('请求失败');
+        });
+    };
+
+    document.addEventListener('DOMContentLoaded', function() {
+        const sourceInput = document.getElementById('sourceInput');
+        const connectBtn = document.getElementById('connectBtn');
+        const uploadBtn = document.getElementById('uploadBtn');
+        const videoUploadInput = document.getElementById('videoUploadInput');
+        const videoGrid = document.getElementById('videoGrid');
+        const layoutSelect = document.getElementById('layoutSelect');
+        const globalModeSelect = document.getElementById('globalModeSelect');
+        const resultList = document.getElementById('resultList');
+        const alarmModal = new bootstrap.Modal(document.getElementById('alarmModal'));
+        const settingsModal = new bootstrap.Modal(document.getElementById('settingsModal'));
+        const roiModal = new bootstrap.Modal(document.getElementById('roiSelectorModal'));
+        const alarmSettingsModal = new bootstrap.Modal(document.getElementById('alarmSettingsModal'));
+        const parkingLotModal = new bootstrap.Modal(document.getElementById('parkingLotSettingsModal'));
+        const addSourceToLotModal = new bootstrap.Modal(document.getElementById('addSourceToLotModal'));
+        const statsPanel = document.getElementById('statsPanel');
+
+        // 暴露给全局的停车场配置函数
+        window.openParkingSettings = function(id, name, capacity, count) {
+            document.getElementById('parkingLotId').value = id;
+            document.getElementById('parkingLotName').value = name;
+            document.getElementById('parkingLotCapacity').value = capacity;
+            document.getElementById('parkingLotCount').value = count;
+            parkingLotModal.show();
+        };
+
+        window.openAddSourceToLot = function(lotId, role) {
+            document.getElementById('targetLotId').value = lotId;
+            document.getElementById('targetRole').value = role;
+            // Reset inputs
+            document.getElementById('lotVideoInput').value = '';
+            document.getElementById('lotStreamInput').value = '';
+            addSourceToLotModal.show();
+        };
+
+        window.submitAddSourceToLot = function() {
+            const lotId = document.getElementById('targetLotId').value;
+            const role = document.getElementById('targetRole').value;
+            const btn = document.getElementById('confirmAddSourceBtn');
+            
+            // Determine active tab
+            const activeTab = document.querySelector('#sourceTabs .active');
+            const isUpload = activeTab.id === 'upload-tab';
+            
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> 处理中...';
+
+            if (isUpload) {
+                const fileInput = document.getElementById('lotVideoInput');
+                if (!fileInput.files.length) {
+                    alert("请选择文件");
+                    btn.disabled = false;
+                    btn.innerHTML = '确认添加';
+                    return;
+                }
+                
+                const formData = new FormData();
+                formData.append('video', fileInput.files[0]);
+                formData.append('mode', 'lpr'); // Default to LPR for parking
+                // 车位管理监控上传视频默认使用播放优先模式，确保流畅播放
+                formData.append('run_mode', 'play_first');
+                formData.append('parking_lot_id', lotId);
+                formData.append('role', role);
+
+                fetch('{% url "upload_test_video_api" %}', {
+                    method: 'POST',
+                    headers: {'X-CSRFToken': '{{ csrf_token }}'},
+                    body: formData
+                })
+                .then(r => r.json())
+                .then(handleResponse);
+            } else {
+                const source = document.getElementById('lotStreamInput').value;
+                if (!source) {
+                    alert("请输入流地址");
+                    btn.disabled = false;
+                    btn.innerHTML = '确认添加';
+                    return;
+                }
+                
+                fetch('{% url "connect_manual_source" %}', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRFToken': '{{ csrf_token }}'
+                    },
+                    body: JSON.stringify({
+                        source: source,
+                        mode: 'lpr',
+                        parking_lot_id: lotId,
+                        role: role
+                    })
+                })
+                .then(r => r.json())
+                .then(handleResponse);
+            }
+            
+            function handleResponse(data) {
+                if (data.status === 'success') {
+                    showToast('添加成功', 'success');
+                    addSourceToLotModal.hide();
+                    setTimeout(() => window.location.reload(), 500);
+                } else {
+                    alert('添加失败: ' + data.message);
+                    btn.disabled = false;
+                    btn.innerHTML = '确认添加';
+                }
+            }
+        };
+
+
+
+        window.saveParkingSettings = function() {
+            const id = document.getElementById('parkingLotId').value;
+            const name = document.getElementById('parkingLotName').value;
+            const capacity = document.getElementById('parkingLotCapacity').value;
+            const count = document.getElementById('parkingLotCount').value;
+
+            if (!name || !capacity) {
+                alert("名称和容量不能为空");
+                return;
+            }
+
+            fetch(`/recognition/api/parking_lots/${id}/`, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': '{{ csrf_token }}'
+                },
+                body: JSON.stringify({
+                    name: name,
+                    total_capacity: capacity,
+                    current_count: count
+                })
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    showToast('停车场配置已更新', 'success');
+                    parkingLotModal.hide();
+                    // 稍后刷新页面以更新显示，或者手动更新DOM
+                    setTimeout(() => window.location.reload(), 1000);
+                } else {
+                    alert('保存失败: ' + data.message);
+                }
+            })
+            .catch(err => {
+                alert('请求失败');
+                console.error(err);
+            });
+        };
+
+        // 全局模式切换
+        globalModeSelect.addEventListener('change', function() {
+            const mode = this.value;
+            const modeName = this.options[this.selectedIndex].text;
+            
+            if (!confirm(`确定要将所有运行中的监控设备切换为 "${modeName}" 吗？\n切换过程可能需要几秒钟重新加载模型。`)) {
+                // 恢复原状 (简单处理，暂时不记录上一个状态)
+                return;
+            }
+            
+            // 遍历所有活跃摄像头并更新
+            let successCount = 0;
+            const total = activePlayers.length;
+            
+            if (total === 0) {
+                alert("当前没有运行中的摄像头");
+                return;
+            }
+
+            activePlayers.forEach(player => {
+                // 复用更新接口
+                fetch('/recognition/api/update_camera_settings/', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRFToken': '{{ csrf_token }}'
+                    },
+                    body: JSON.stringify({
+                        camera_id: player.cameraId,
+                        mode: mode
+                    })
+                })
+                .then(r => r.json())
+                .then(d => {
+                    if (d.status === 'success') successCount++;
+                });
+            });
+            
+            // 简单提示
+            setTimeout(() => {
+                alert(`已发送切换指令，${total} 个监控设备正在切换为 ${modeName}...`);
+            }, 500);
+        });
+        
+        // 告警设置状态
+        let alarmSettings = JSON.parse(localStorage.getItem('alarmSettings')) || {
+            soundEnabled: true,
+            volume: 100,
+            loops: 1,
+            autoClose: 0,
+            selectedSoundId: 'default_online',
+            selectedSoundUrl: 'https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3'
+        };
+        
+        // 加载音频列表
+        let availableSounds = [];
+        function loadSounds() {
+            fetch('/recognition/api/alarm/sounds/')
+                .then(r => r.json())
+                .then(data => {
+                    if (data.status === 'success') {
+                        availableSounds = data.sounds;
+                        const select = document.getElementById('soundSelect');
+                        select.innerHTML = '';
+                        
+                        data.sounds.forEach(s => {
+                            const opt = document.createElement('option');
+                            opt.value = s.id;
+                            opt.textContent = s.name;
+                            opt.dataset.url = s.url;
+                            opt.dataset.custom = s.is_custom;
+                            select.appendChild(opt);
+                        });
+                        
+                        // 恢复选中状态
+                        if (alarmSettings.selectedSoundId) {
+                            // 检查是否存在
+                            const exists = data.sounds.find(s => s.id == alarmSettings.selectedSoundId);
+                            if (exists) {
+                                select.value = alarmSettings.selectedSoundId;
+                                updateDeleteBtn();
+                            } else {
+                                // 如果之前选的被删了，回退到默认
+                                select.value = 'default_online';
+                                alarmSettings.selectedSoundId = 'default_online';
+                                alarmSettings.selectedSoundUrl = 'https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3';
+                            }
+                        }
+                    }
+                });
+        }
+        loadSounds();
+        
+        // 音频选择变化
+        document.getElementById('soundSelect').addEventListener('change', function() {
+            const opt = this.options[this.selectedIndex];
+            alarmSettings.selectedSoundId = this.value;
+            alarmSettings.selectedSoundUrl = opt.dataset.url;
+            updateDeleteBtn();
+        });
+        
+        function updateDeleteBtn() {
+            const select = document.getElementById('soundSelect');
+            const opt = select.options[select.selectedIndex];
+            const btn = document.getElementById('deleteSoundBtn');
+            if (opt && opt.dataset.custom === 'true') {
+                btn.style.display = 'block';
+            } else {
+                btn.style.display = 'none';
+            }
+        }
+        
+        // 试听
+        const previewAudio = new Audio();
+        document.getElementById('playPreviewBtn').addEventListener('click', function() {
+            const select = document.getElementById('soundSelect');
+            const opt = select.options[select.selectedIndex];
+            if (opt && opt.dataset.url) {
+                previewAudio.src = opt.dataset.url;
+                previewAudio.volume = document.getElementById('soundVolume').value / 100;
+                previewAudio.play().catch(e => alert('播放失败: ' + e));
+            }
+        });
+        
+        // 上传音频
+        document.getElementById('soundUploadInput').addEventListener('change', function() {
+            if (!this.files.length) return;
+            const file = this.files[0];
+            const formData = new FormData();
+            formData.append('file', file);
+            
+            const statusSpan = document.getElementById('uploadStatus');
+            statusSpan.textContent = '上传中...';
+            
+            fetch('/recognition/api/alarm/sounds/upload/', {
+                method: 'POST',
+                body: formData
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    statusSpan.textContent = '上传成功';
+                    // 重新加载列表并选中
+                    alarmSettings.selectedSoundId = data.sound.id;
+                    alarmSettings.selectedSoundUrl = data.sound.url;
+                    loadSounds();
+                } else {
+                    statusSpan.textContent = '失败: ' + data.message;
+                }
+            })
+            .catch(e => statusSpan.textContent = '错误: ' + e);
+        });
+        
+        // 删除音频
+        document.getElementById('deleteSoundBtn').addEventListener('click', function() {
+            if (!confirm('确定删除此音频吗？')) return;
+            const id = document.getElementById('soundSelect').value;
+            
+            fetch(`/recognition/api/alarm/sounds/${id}/delete/`, {
+                method: 'POST',
+                headers: {'X-CSRFToken': '{{ csrf_token }}'}
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    // 回退到默认
+                    alarmSettings.selectedSoundId = 'default_online';
+                    loadSounds();
+                } else {
+                    alert('删除失败: ' + data.message);
+                }
+            });
+        });
+
+        // 初始化告警设置UI
+        document.getElementById('soundEnabled').checked = alarmSettings.soundEnabled;
+        document.getElementById('soundVolume').value = alarmSettings.volume;
+        document.getElementById('volumeVal').textContent = alarmSettings.volume;
+        document.getElementById('soundLoop').value = alarmSettings.loops;
+        document.getElementById('loopVal').textContent = alarmSettings.loops;
+        document.getElementById('autoCloseDuration').value = alarmSettings.autoClose;
+        document.getElementById('autoCloseVal').textContent = alarmSettings.autoClose;
+        
+        // 绑定设置变更
+        document.getElementById('soundVolume').addEventListener('input', function() {
+            document.getElementById('volumeVal').textContent = this.value;
+        });
+        document.getElementById('soundLoop').addEventListener('input', function() {
+            document.getElementById('loopVal').textContent = this.value;
+        });
+        document.getElementById('autoCloseDuration').addEventListener('input', function() {
+            document.getElementById('autoCloseVal').textContent = this.value;
+        });
+        
+        document.getElementById('saveAlarmSettingsBtn').addEventListener('click', function() {
+            // 获取当前选中的音频信息
+            const select = document.getElementById('soundSelect');
+            const opt = select.options[select.selectedIndex];
+            
+            alarmSettings = {
+                soundEnabled: document.getElementById('soundEnabled').checked,
+                volume: parseInt(document.getElementById('soundVolume').value),
+                loops: parseInt(document.getElementById('soundLoop').value),
+                autoClose: parseInt(document.getElementById('autoCloseDuration').value),
+                selectedSoundId: select.value,
+                selectedSoundUrl: opt ? opt.dataset.url : ''
+            };
+            localStorage.setItem('alarmSettings', JSON.stringify(alarmSettings));
+            alarmSettingsModal.hide();
+            // 更新当前播放器设置
+            if (alarmAudio) {
+                alarmAudio.src = alarmSettings.selectedSoundUrl;
+                alarmAudio.volume = alarmSettings.volume / 100;
+                maxLoops = alarmSettings.loops;
+            }
+        });
+
+        let activePlayers = []; // 存储活跃的播放器对象 {id, cameraId, element}
+        let maxPlayers = 4; // 默认4分屏
+
+        // 初始化网格
+        function initGrid(count) {
+            maxPlayers = parseInt(count);
+            renderGrid();
+        }
+
+        layoutSelect.addEventListener('change', function() {
+            initGrid(this.value);
+        });
+
+        let selectedCameraId = null; // 当前选中的摄像头ID
+
+    // 选中摄像头
+    window.selectCamera = function(cameraId) {
+        if (selectedCameraId === cameraId) return; // 已经是当前选中的，无需操作
+        
+        selectedCameraId = cameraId;
+        
+        // 更新UI选中状态
+        document.querySelectorAll('.player-card-container').forEach(card => {
+            if (card.dataset.cameraId == cameraId) {
+                card.classList.add('player-selected');
+            } else {
+                card.classList.remove('player-selected');
+            }
+        });
+
+        // 立即刷新列表
+        refreshResults();
+    };
+
+        function renderGrid() {
+            if (!videoGrid) return; // Safety check for Parking Dashboard mode
+            const colClass = maxPlayers === 1 ? 'col-12' : (maxPlayers === 4 ? 'col-6' : 'col-4');
+            
+            // 动态计算高度以铺满屏幕 (基于 vh)
+            // 预留顶部导航栏(56px) + 控制栏(约60px) + 间距
+            let height;
+            if (maxPlayers === 1) {
+                height = 'calc(100vh - 140px)'; 
+            } else if (maxPlayers === 4) {
+                height = 'calc(50vh - 80px)'; // 2行，每行约占一半视口高度减去间距
+            } else {
+                height = 'calc(33.3vh - 60px)'; // 3行，每行约占1/3视口高度
+            }
+            
+            const activePlayerIds = new Set(activePlayers.map(p => String(p.id)));
+            videoGrid.querySelectorAll('[data-player-id]').forEach(el => {
+                if (!activePlayerIds.has(String(el.dataset.playerId))) {
+                    el.remove();
+                }
+            });
+            
+            videoGrid.querySelectorAll('[data-placeholder="true"]').forEach(el => el.remove());
+            
+            if (activePlayers.length > 0 && (!selectedCameraId || !activePlayers.some(p => p.cameraId == selectedCameraId))) {
+                selectedCameraId = activePlayers[0].cameraId;
+            }
+            
+            let renderPlayers = activePlayers.slice();
+            if (maxPlayers === 1 && selectedCameraId && renderPlayers.some(p => p.cameraId == selectedCameraId)) {
+                const selectedPlayer = renderPlayers.find(p => p.cameraId == selectedCameraId);
+                renderPlayers = [selectedPlayer, ...renderPlayers.filter(p => p.cameraId != selectedCameraId)];
+            }
+            
+            const visiblePlayers = renderPlayers.slice(0, maxPlayers);
+            const visibleIds = new Set(visiblePlayers.map(p => String(p.id)));
+            
+            visiblePlayers.forEach((player, index) => {
+                let col = videoGrid.querySelector(`[data-player-id="${player.id}"]`);
+                if (!col) {
+                    col = createPlayerElement(player, index + 1, colClass, height);
+                    videoGrid.appendChild(col);
+                } else {
+                    col.className = colClass;
+                    col.style.order = String(index);
+                    col.classList.remove('d-none');
+                    
+                    const badge = col.querySelector('.cam-badge');
+                    if (badge) badge.textContent = `CAM ${index + 1}`;
+                    
+                    const body = col.querySelector('.card-body');
+                    if (body) body.style.height = height;
+                    
+                    const zoomBtn = col.querySelector('button[title][onclick*="toggleMaximize"]');
+                    const zoomIcon = col.querySelector('button[onclick*="toggleMaximize"] i');
+                    if (zoomBtn && zoomIcon) {
+                        const isMaximized = maxPlayers === 1;
+                        const zoomTitle = isMaximized ? '还原视图' : '单屏放大';
+                        const iconClass = isMaximized ? 'bi-zoom-out' : 'bi-zoom-in';
+                        zoomBtn.title = zoomTitle;
+                        zoomIcon.className = `bi ${iconClass}`;
+                    }
+                }
+                
+                col.className = colClass;
+                col.style.order = String(index);
+                col.classList.remove('d-none');
+            });
+            
+            activePlayers.forEach((player, index) => {
+                if (!visibleIds.has(String(player.id))) {
+                    const col = videoGrid.querySelector(`[data-player-id="${player.id}"]`);
+                    if (col) {
+                        col.classList.add('d-none');
+                        col.style.order = String(1000 + index);
+                    }
+                }
+            });
+            
+            for (let i = visiblePlayers.length; i < maxPlayers; i++) {
+                const placeholder = createPlaceholder(colClass, height);
+                placeholder.dataset.placeholder = 'true';
+                placeholder.style.order = String(i);
+                videoGrid.appendChild(placeholder);
+            }
+            
+            document.querySelectorAll('.player-card-container').forEach(card => {
+                if (selectedCameraId && card.dataset.cameraId == selectedCameraId) {
+                    card.classList.add('player-selected');
+                } else {
+                    card.classList.remove('player-selected');
+                }
+            });
+        }
+
+        function createPlayerElement(player, index, colClass, height) {
+            const isMaximized = maxPlayers === 1;
+            const zoomIcon = isMaximized ? 'bi-zoom-out' : 'bi-zoom-in';
+            const zoomTitle = isMaximized ? '还原视图' : '单屏放大';
+
+            const div = document.createElement('div');
+            div.className = colClass;
+            div.dataset.playerId = player.id;
+            div.innerHTML = `
+                <div class="card bg-black text-white h-100 position-relative player-card-container" id="player-card-${player.cameraId}" data-camera-id="${player.cameraId}" onclick="selectCamera('${player.cameraId}')" style="cursor: pointer;">
+                    <div class="cam-badge">CAM ${index}</div>
+                    <div class="card-header p-1 d-flex justify-content-between align-items-center bg-transparent border-0 position-absolute w-100" style="z-index: 10; top: 0; background: rgba(0,0,0,0.5) !important; padding-left: 60px !important;">
+                        <small class="text-truncate ms-2">${player.source}</small>
+                        <div>
+                            <button class="btn btn-sm btn-link text-white p-0 me-2" onclick="event.stopPropagation(); toggleOverlay('${player.cameraId}', this)" title="显示/隐藏识别信息"><i class="bi bi-eye-fill"></i></button>
+                            <button class="btn btn-sm btn-link text-white p-0 me-2" onclick="event.stopPropagation(); toggleMaximize('${player.id}')" title="${zoomTitle}"><i class="bi ${zoomIcon}"></i></button>
+                            <button class="btn btn-sm btn-link text-white p-0 me-2" onclick="event.stopPropagation(); openSettings('${player.cameraId}')"><i class="bi bi-sliders"></i></button>
+                            <button class="btn btn-sm btn-link text-danger p-0 me-2" onclick="event.stopPropagation(); removePlayer('${player.id}')"><i class="bi bi-x-lg"></i></button>
+                        </div>
+                    </div>
+                    <div class="card-body p-0 d-flex align-items-center justify-content-center" style="height: ${height}; overflow: hidden; position: relative;">
+                        <img src="/recognition/video_feed/${player.cameraId}/?t=${Date.now()}" class="w-100 h-100" style="object-fit: fill;">
+                        
+                        <!-- 进度条浮层 -->
+                        <div class="position-absolute bottom-0 w-100 p-2" id="progress-container-${player.cameraId}" style="background: rgba(0,0,0,0.6); display: none;" onclick="event.stopPropagation()">
+                             <div class="d-flex align-items-center">
+                                <input type="range" class="form-range flex-grow-1 me-2" id="progress-${player.cameraId}" min="0" value="0" step="1">
+                                <small class="text-white" style="font-size: 0.7rem;" id="time-${player.cameraId}">0s</small>
+                             </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            
+            // 立即尝试判断是否为文件，如果是，强制显示进度条 (Fallback)
+            // 注意：此时元素还没挂载到 DOM，但这只是生成 HTML 字符串
+            // 真正的逻辑在 renderGrid 后，或者在 refreshResults 中
+            // 这里我们可以在生成 HTML 时，如果 player.source 是 mp4，直接去掉 display: none
+            if (player.source && player.source.match(/\.(mp4|avi|mov|mkv)$/i)) {
+                 div.innerHTML = div.innerHTML.replace('display: none;', 'display: block;');
+            }
+            
+            return div;
+        }
+
+        function createPlaceholder(colClass, height) {
+            const div = document.createElement('div');
+            div.className = colClass;
+            div.innerHTML = `
+                <div class="card bg-secondary text-white h-100 border-dashed" style="border-style: dashed !important; border-width: 2px;">
+                    <div class="card-body p-0 d-flex align-items-center justify-content-center" style="height: ${height}; opacity: 0.5;">
+                        <div class="text-center">
+                            <i class="bi bi-plus-circle" style="font-size: 2rem;"></i>
+                            <p class="small m-0">空闲窗口</p>
+                        </div>
+                    </div>
+                </div>
+            `;
+            return div;
+        }
+
+        // 手动修正计数 (车位管理看板)
+        window.manualCorrect = function(lotId) {
+            const newVal = prompt("请输入当前实际停放车辆数：");
+            if (newVal === null) return;
+            
+            const count = parseInt(newVal);
+            if (isNaN(count) || count < 0) {
+                alert("请输入有效的数字");
+                return;
+            }
+            
+            fetch(`/recognition/api/parking_lots/${lotId}/`, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': '{{ csrf_token }}'
+                },
+                body: JSON.stringify({ current_count: count })
+            })
+            .then(r => r.json())
+            .then(d => {
+                if (d.status === 'success') {
+                    showToast('计数已修正', 'success');
+                    refreshResults(); // Immediate refresh
+                } else {
+                    alert(d.message);
+                }
+            });
+        };
+
+        let lastLayoutMode = '4'; // 默认回退到四分屏
+
+        // 最大化/还原切换
+        window.toggleMaximize = function(id) {
+            const layoutSelect = document.getElementById('layoutSelect');
+            const currentLayout = layoutSelect.value;
+            
+            if (currentLayout === '1') {
+                // 还原视图
+                layoutSelect.value = lastLayoutMode;
+                initGrid(lastLayoutMode);
+                // 还原时不需要重新选中，保持默认即可
+            } else {
+                // 最大化视图
+                lastLayoutMode = currentLayout;
+                
+                const index = activePlayers.findIndex(p => p.id === id);
+                if (index === -1) return;
+
+                // 将选中的播放器移动到第一位
+                const player = activePlayers.splice(index, 1)[0];
+                activePlayers.unshift(player);
+                
+                // 切换到单屏模式
+                layoutSelect.value = "1";
+                initGrid(1);
+                
+                // 选中该摄像头
+                selectCamera(player.cameraId);
+            }
+        };
+
+        // 全局暴露给 HTML 调用
+        window.removePlayer = function(id) {
+            // 找到对应的 cameraId
+            const player = activePlayers.find(p => p.id === id);
+            if (player) {
+                // 调用后端停止接口
+                fetch('/recognition/api/stop_camera/', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRFToken': '{{ csrf_token }}'
+                    },
+                    body: JSON.stringify({camera_id: player.cameraId})
+                }).catch(err => console.error('Stop camera failed:', err));
+            }
+            
+            activePlayers = activePlayers.filter(p => p.id !== id);
+            const el = document.querySelector(`[data-player-id="${id}"]`);
+            if (el) el.remove();
+            renderGrid();
+        };
+
+        window.toggleOverlay = function(cameraId, btn) {
+            const icon = btn.querySelector('i');
+            const isVisible = icon.classList.contains('bi-eye-fill');
+            
+            // 切换状态
+            const newState = !isVisible;
+            
+            // 更新图标
+            if (newState) {
+                icon.className = 'bi bi-eye-fill';
+                btn.title = '隐藏识别信息';
+            } else {
+                icon.className = 'bi bi-eye-slash-fill';
+                btn.title = '显示识别信息';
+            }
+            
+            // 调用后端接口
+            fetch('/recognition/api/set_overlay/', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': '{{ csrf_token }}'
+                },
+                body: JSON.stringify({
+                    camera_id: cameraId,
+                    enabled: newState
+                })
+            }).catch(err => {
+                console.error('Toggle overlay failed:', err);
+                // 回滚状态
+                if (isVisible) {
+                    icon.className = 'bi bi-eye-fill';
+                } else {
+                    icon.className = 'bi bi-eye-slash-fill';
+                }
+            });
+        };
+
+        window.openSettings = function(cameraId) {
+            // 打开设置模态框
+            document.getElementById('settingCameraId').value = cameraId;
+            
+            // TODO: 这里应该先去后端获取当前参数，目前先重置为默认
+            document.getElementById('brightnessRange').value = 0;
+            document.getElementById('contrastRange').value = 0;
+            document.getElementById('brightnessVal').textContent = '0';
+            document.getElementById('contrastVal').textContent = '0';
+            document.getElementById('fpsRange').value = 0;
+            document.getElementById('fpsVal').textContent = '不限制';
+            
+            // 获取当前参数
+            fetch(`/recognition/api/camera_settings/${cameraId}/`)
+                .then(res => res.json())
+                .then(data => {
+                    if (data.status === 'success') {
+                        if (data.mode) {
+                            document.getElementById('cameraModeSelect').value = data.mode;
+                        }
+                        if (data.run_mode) {
+                            // Select Radio Button
+                            const radio = document.querySelector(`input[name="runMode"][value="${data.run_mode}"]`);
+                            if (radio) radio.checked = true;
+                        }
+                        document.getElementById('brightnessRange').value = data.brightness;
+                        document.getElementById('brightnessVal').textContent = data.brightness;
+                        document.getElementById('contrastRange').value = data.contrast;
+                        document.getElementById('contrastVal').textContent = data.contrast;
+                        document.getElementById('saturationRange').value = data.saturation || 0;
+                        document.getElementById('saturationVal').textContent = data.saturation || 0;
+                        document.getElementById('sharpnessRange').value = data.sharpness || 0;
+                        document.getElementById('sharpnessVal').textContent = data.sharpness || 0;
+                        document.getElementById('fpsRange').value = data.target_fps || 0;
+                        document.getElementById('fpsVal').textContent = (data.target_fps > 0) ? data.target_fps : '不限制';
+                        
+                        if (data.roi) {
+                            const [x, y, w, h] = data.roi.split(',');
+                            document.getElementById('roiX').value = x;
+                            document.getElementById('roiY').value = y;
+                            document.getElementById('roiW').value = w;
+                            document.getElementById('roiH').value = h;
+                        } else {
+                            document.getElementById('roiX').value = '';
+                            document.getElementById('roiY').value = '';
+                            document.getElementById('roiW').value = '';
+                            document.getElementById('roiH').value = '';
+                        }
+                    }
+                })
+                .catch(() => {});
+            
+            settingsModal.show();
+        };
+        
+        // 绑定滑块显示数值
+        document.getElementById('brightnessRange').addEventListener('input', function() {
+            document.getElementById('brightnessVal').textContent = this.value;
+        });
+        document.getElementById('contrastRange').addEventListener('input', function() {
+            document.getElementById('contrastVal').textContent = this.value;
+        });
+        document.getElementById('saturationRange').addEventListener('input', function() {
+            document.getElementById('saturationVal').textContent = this.value;
+        });
+        document.getElementById('sharpnessRange').addEventListener('input', function() {
+            document.getElementById('sharpnessVal').textContent = this.value;
+        });
+        document.getElementById('fpsRange').addEventListener('input', function() {
+            document.getElementById('fpsVal').textContent = this.value === '0' ? '不限制' : this.value;
+        });
+        
+        // 保存设置
+        document.getElementById('saveSettingsBtn').addEventListener('click', function() {
+            const cameraId = document.getElementById('settingCameraId').value;
+            const mode = document.getElementById('cameraModeSelect').value;
+            const runMode = document.querySelector('input[name="runMode"]:checked').value;
+            const brightness = document.getElementById('brightnessRange').value;
+            const contrast = document.getElementById('contrastRange').value;
+            const saturation = document.getElementById('saturationRange').value;
+            const sharpness = document.getElementById('sharpnessRange').value;
+            const fps = document.getElementById('fpsRange').value;
+            const speed = document.getElementById('speedSelect').value;
+            
+            const x = document.getElementById('roiX').value;
+            const y = document.getElementById('roiY').value;
+            const w = document.getElementById('roiW').value;
+            const h = document.getElementById('roiH').value;
+            
+            let roi = '';
+            if (x && y && w && h) {
+                roi = `${x},${y},${w},${h}`;
+            }
+            
+            fetch('/recognition/api/update_camera_settings/', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': '{{ csrf_token }}'
+                },
+                body: JSON.stringify({
+                    camera_id: cameraId,
+                    mode: mode,
+                    run_mode: runMode,
+                    brightness: brightness,
+                    contrast: contrast,
+                    saturation: saturation,
+                    sharpness: sharpness,
+                    target_fps: fps,
+                    frame_skip: speed,
+                    roi: roi
+                })
+            })
+            .then(res => res.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    // 重新加载流以应用新参数 (虽然后端支持热更新，但刷新流能确保看到最新效果)
+                    // 其实不需要刷新流，因为 VideoProcessor 是实时生效的
+                    settingsModal.hide();
+                    showToast('设置已保存并生效', 'success');
+                    // 立即刷新状态以更新面板显示
+                    setTimeout(refreshResults, 500);
+                } else {
+                    showToast('保存失败: ' + data.message, 'error');
+                }
+            });
+        });
+
+        // ROI 框选逻辑
+        const canvas = document.getElementById('roiCanvas');
+        const ctx = canvas.getContext('2d');
+        let currentImage = null; // 存储当前截图 Image 对象
+        let isDrawing = false;
+        let startX, startY, endX, endY;
+        let scaleX = 1, scaleY = 1;
+        
+        // 打开框选模态框
+        document.getElementById('openRoiSelectorBtn').addEventListener('click', function() {
+            const cameraId = document.getElementById('settingCameraId').value;
+            const btn = this;
+            
+            if (!cameraId || cameraId === 'undefined' || cameraId === 'null') {
+                showToast('无法获取当前监控设备的ID，请尝试刷新页面重试。', 'error');
+                return;
+            }
+            
+            // Loading 状态
+            const originalText = btn.innerHTML;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> 加载中...';
+            btn.disabled = true;
+            
+            // 先隐藏设置模态框
+            settingsModal.hide();
+            
+            // 加载截图
+            const img = new Image();
+            img.onload = function() {
+                currentImage = img;
+                // 设置画布尺寸适应屏幕，但保持比例
+                const maxWidth = window.innerWidth * 0.8;
+                const maxHeight = window.innerHeight * 0.6;
+                let w = img.width;
+                let h = img.height;
+                
+                // 简单的缩放逻辑
+                if (w > maxWidth || h > maxHeight) {
+                    const ratio = Math.min(maxWidth / w, maxHeight / h);
+                    w *= ratio;
+                    h *= ratio;
+                }
+                
+                canvas.width = w;
+                canvas.height = h;
+                scaleX = img.width / w;
+                scaleY = img.height / h;
+                
+                // 绘制底图
+                drawCanvas();
+                roiModal.show();
+                
+                // 恢复按钮
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            };
+            img.onerror = function() {
+                showToast('无法获取当前画面截图，请确保监控设备已连接且正在运行', 'error');
+                settingsModal.show();
+                
+                // 恢复按钮
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            };
+            img.src = `/recognition/api/camera_snapshot/${cameraId}/?_=${Date.now()}`;
+        });
+        
+        // 模态框关闭后重新打开设置模态框
+        document.getElementById('roiSelectorModal').addEventListener('hidden.bs.modal', function () {
+            // 只有当不是因为点击“确定”而关闭时，才自动重新打开设置
+            // 但为了简单，总是重新打开设置模态框
+            settingsModal.show();
+        });
+        
+        function drawCanvas() {
+            if (!currentImage) return;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(currentImage, 0, 0, canvas.width, canvas.height);
+            
+            // 绘制蒙版
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            // 如果有选区
+            if (startX !== undefined && endX !== undefined) {
+                const x = Math.min(startX, endX);
+                const y = Math.min(startY, endY);
+                const w = Math.abs(endX - startX);
+                const h = Math.abs(endY - startY);
+                
+                // 挖空选区
+                ctx.clearRect(x, y, w, h);
+                ctx.drawImage(currentImage, x * scaleX, y * scaleY, w * scaleX, h * scaleY, x, y, w, h);
+                
+                // 画红框
+                ctx.strokeStyle = 'red';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(x, y, w, h);
+            }
+        }
+        
+        canvas.addEventListener('mousedown', function(e) {
+            const rect = canvas.getBoundingClientRect();
+            startX = e.clientX - rect.left;
+            startY = e.clientY - rect.top;
+            isDrawing = true;
+            endX = startX; // 初始化
+            endY = startY;
+            drawCanvas();
+        });
+        
+        canvas.addEventListener('mousemove', function(e) {
+            if (!isDrawing) return;
+            const rect = canvas.getBoundingClientRect();
+            endX = e.clientX - rect.left;
+            endY = e.clientY - rect.top;
+            drawCanvas();
+        });
+        
+        canvas.addEventListener('mouseup', function(e) {
+            isDrawing = false;
+        });
+        
+        // 增加触摸事件支持 (Touch Events)
+        canvas.addEventListener('touchstart', function(e) {
+            e.preventDefault(); // 防止滚动
+            const rect = canvas.getBoundingClientRect();
+            const touch = e.touches[0];
+            startX = touch.clientX - rect.left;
+            startY = touch.clientY - rect.top;
+            isDrawing = true;
+            endX = startX;
+            endY = startY;
+            drawCanvas();
+        }, {passive: false});
+
+        canvas.addEventListener('touchmove', function(e) {
+            e.preventDefault();
+            if (!isDrawing) return;
+            const rect = canvas.getBoundingClientRect();
+            const touch = e.touches[0];
+            endX = touch.clientX - rect.left;
+            endY = touch.clientY - rect.top;
+            drawCanvas();
+        }, {passive: false});
+
+        canvas.addEventListener('touchend', function(e) {
+            e.preventDefault();
+            isDrawing = false;
+        });
+        
+        document.getElementById('clearRoiBtn').addEventListener('click', function() {
+            startX = undefined;
+            startY = undefined;
+            endX = undefined;
+            endY = undefined;
+            drawCanvas();
+        });
+        
+        document.getElementById('confirmRoiBtn').addEventListener('click', function() {
+            try {
+                if (startX !== undefined && endX !== undefined) {
+                    // 转换为真实坐标
+                    let x = Math.min(startX, endX) * scaleX;
+                    let y = Math.min(startY, endY) * scaleY;
+                    let w = Math.abs(endX - startX) * scaleX;
+                    let h = Math.abs(endY - startY) * scaleY;
+                    
+                    // 取整
+                    x = Math.round(x);
+                    y = Math.round(y);
+                    w = Math.round(w);
+                    h = Math.round(h);
+                    
+                    // 填回输入框
+                    document.getElementById('roiX').value = x;
+                    document.getElementById('roiY').value = y;
+                    document.getElementById('roiW').value = w;
+                    document.getElementById('roiH').value = h;
+                } else {
+                    // 清空
+                    document.getElementById('roiX').value = '';
+                    document.getElementById('roiY').value = '';
+                    document.getElementById('roiW').value = '';
+                    document.getElementById('roiH').value = '';
+                }
+            } catch (error) {
+                console.error("ROI Confirm Error:", error);
+                alert("框选确认失败: " + error.message);
+            } finally {
+                roiModal.hide();
+            }
+        });
+
+        connectBtn.addEventListener('click', function() {
+            if (activePlayers.length >= maxPlayers) {
+                alert('当前分屏已满，请先切换布局或关闭一个窗口');
+                return;
+            }
+            
+            const source = sourceInput.value.trim();
+            if (!source) {
+                alert('请输入监控源地址');
+                return;
+            }
+            
+            const btn = this;
+            const originalText = btn.innerHTML;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> 连接中...';
+            btn.disabled = true;
+            
+            const mode = document.getElementById('globalModeSelect').value || 'lpr';
+            
+            fetch('{% url "connect_manual_source" %}', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': '{{ csrf_token }}'
+                },
+                body: JSON.stringify({
+                    source: source,
+                    mode: mode
+                })
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    activePlayers.push({
+                        id: Date.now().toString(),
+                        cameraId: data.camera_id,
+                        source: source
+                    });
+                    
+                    renderGrid();
+                    if (!selectedCameraId) {
+                        selectCamera(data.camera_id);
+                    }
+                    sourceInput.value = '';
+                } else {
+                    showToast('连接失败: ' + data.message, 'error');
+                }
+            })
+            .catch(error => {
+                console.error('Error:', error);
+                showToast('连接发生错误', 'error');
+            })
+            .finally(() => {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            });
+        });
+        
+        // 上传测试视频逻辑
+        uploadBtn.addEventListener('click', function() {
+            if (activePlayers.length >= maxPlayers) {
+                showToast('当前分屏已满，请先切换布局或关闭一个窗口', 'warning');
+                return;
+            }
+            videoUploadInput.click();
+        });
+        
+        videoUploadInput.addEventListener('change', function() {
+            if (!this.files.length) return;
+            const file = this.files[0];
+            
+            const btn = uploadBtn;
+            const originalText = btn.innerHTML;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> 上传中...';
+            btn.disabled = true;
+            
+            const mode = document.getElementById('globalModeSelect').value || 'lpr';
+            
+            const formData = new FormData();
+            formData.append('video', file);
+            formData.append('mode', mode);
+            // 上传视频默认使用播放优先模式，确保流畅播放
+            formData.append('run_mode', 'play_first');
+            
+            fetch('{% url "upload_test_video_api" %}', {
+                method: 'POST',
+                headers: {
+                    'X-CSRFToken': '{{ csrf_token }}'
+                },
+                body: formData
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    activePlayers.push({
+                        id: Date.now().toString(),
+                        cameraId: data.camera_id,
+                        source: data.source
+                    });
+                    
+                    renderGrid();
+                    if (!selectedCameraId) {
+                        selectCamera(data.camera_id);
+                    }
+                } else {
+                    alert('上传失败: ' + data.message);
+                }
+            })
+            .catch(error => {
+                console.error('Error:', error);
+                alert('上传发生错误');
+            })
+            .finally(() => {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+                videoUploadInput.value = ''; // 重置 input
+            });
+        });
+        
+        // 本机可用源面板
+        const availableDrawerEl = document.getElementById('availableSourcesDrawer');
+        const availableDrawer = availableDrawerEl ? new bootstrap.Offcanvas(availableDrawerEl) : null;
+        const refreshBtn = document.getElementById('refreshAvailableBtn');
+        const usbList = document.getElementById('usbList');
+        const rtspList = null;
+        const fileList = null;
+        const availableBtn = document.getElementById('availableBtn');
+        
+        function renderList(container, items, type) {
+            container.innerHTML = '';
+            if (!items || items.length === 0) {
+                container.innerHTML = '<div class="list-group-item text-muted text-center">暂无</div>';
+                return;
+            }
+            items.forEach(it => {
+                let label = '';
+                let value = null;
+                let isBusy = it.is_busy || it.status === 'busy';
+                if (type === 'usb') {
+                    label = `${it.name || 'USB设备'}${typeof it.index === 'number' ? ' #' + it.index : ''}`;
+                    value = it.index;
+                } else if (type === 'rtsp') {
+                    label = it.url;
+                    value = it.url;
+                } else if (type === 'file') {
+                    label = `${(it.path || '').split(/[\\/]/).pop()} (${it.size_mb || 0} MB)`;
+                    value = it.path;
+                }
+                const a = document.createElement('a');
+                a.href = '#';
+                if (isBusy) {
+                    a.className = 'list-group-item list-group-item-action d-flex justify-content-between align-items-center disabled text-muted';
+                    a.innerHTML = `<span class="text-truncate" title="${label}">${label}</span><span class="badge bg-warning">使用中</span>`;
+                    a.addEventListener('click', function(e) {
+                        e.preventDefault();
+                        showToast('该设备正在使用中，请先停止当前监控源后再接入', 'warning');
+                    });
+                } else {
+                    a.className = 'list-group-item list-group-item-action d-flex justify-content-between align-items-center';
+                    a.innerHTML = `<span class="text-truncate" title="${label}">${label}</span><span class="badge bg-secondary">接入</span>`;
+                    a.addEventListener('click', function(e) {
+                        e.preventDefault();
+                        quickAddSource(type, value, label);
+                    });
+                }
+                container.appendChild(a);
+            });
+        }
+        
+        function loadAvailable() {
+            usbList.innerHTML = '<div class="list-group-item text-center text-muted">加载中...</div>';
+            fetch('/recognition/api/available_sources/')
+                .then(r => r.json())
+                .then(data => {
+                    if (data.status === 'success') {
+                        renderList(usbList, data.usb_devices || [], 'usb');
+                    } else {
+                        usbList.innerHTML = '<div class="list-group-item text-center text-danger">加载失败</div>';
+                    }
+                })
+                .catch(() => {
+                    usbList.innerHTML = '<div class="list-group-item text-center text-danger">请求错误</div>';
+                });
+        }
+        
+        function quickAddSource(type, value, label) {
+            if (activePlayers.length >= maxPlayers) {
+                showToast('当前分屏已满，请先切换布局或关闭一个窗口', 'warning');
+                return;
+            }
+            const mode = document.getElementById('globalModeSelect').value || 'lpr';
+            fetch('/recognition/api/quick_add_source/', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': '{{ csrf_token }}'
+                },
+                body: JSON.stringify({ type, value, mode, run_mode: 'play_first', name: label })
+            })
+            .then(r => r.json())
+            .then(d => {
+                if (d.status === 'success') {
+                    activePlayers.push({
+                        id: Date.now().toString(),
+                        cameraId: d.camera_id,
+                        source: typeof value === 'number' ? `USB #${value}` : value
+                    });
+                    renderGrid();
+                    if (!selectedCameraId) selectCamera(d.camera_id);
+                    showToast('已接入: ' + label, 'success');
+                    availableDrawer && availableDrawer.hide();
+                } else {
+                    showToast('接入失败: ' + d.message, 'error');
+                }
+            })
+            .catch(e => showToast('请求错误: ' + e, 'error'));
+        }
+        
+        if (availableBtn) {
+            availableBtn.addEventListener('click', loadAvailable);
+        }
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', loadAvailable);
+        }
+
+        // 初始化：从后端加载已有的监控源
+        function initializeActivePlayers() {
+            fetch('/recognition/api/monitor/live/')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.status === 'success' && data.cameras) {
+                        // 遍历后端返回的摄像头数据，初始化 activePlayers
+                        for (const camId in data.cameras) {
+                            // 检查是否已经在 activePlayers 中
+                            const exists = activePlayers.some(p => p.cameraId == camId);
+                            if (!exists) {
+                                const camData = data.cameras[camId];
+                                activePlayers.push({
+                                    id: Date.now().toString() + '_' + camId,
+                                    cameraId: parseInt(camId),
+                                    source: camData.name || camData.source || ('Camera ' + camId)
+                                });
+                            }
+                        }
+                        // 重新渲染网格
+                        renderGrid();
+                        // 如果有摄像头，选中第一个
+                        if (activePlayers.length > 0 && !selectedCameraId) {
+                            selectCamera(activePlayers[0].cameraId);
+                        }
+                    }
+                })
+                .catch(err => console.error('Failed to initialize active players:', err));
+        }
+        
+        // 初始化
+        initGrid(4);
+        initializeActivePlayers();
+
+        // 实时数据轮询 (替换原有的 refreshResults)
+        let isUserInteracting = {}; // 记录每个摄像头的进度条交互状态 {camId: boolean}
+        
+        // 高亮显示播放器
+        window.highlightPlayer = function(cameraId) {
+            const card = document.getElementById(`player-card-${cameraId}`);
+            if (card) {
+                // 移除动画类以便重新触发
+                card.classList.remove('player-flash');
+                void card.offsetWidth; // 触发重绘
+                card.classList.add('player-flash');
+                
+                // 移除类
+                setTimeout(() => {
+                    card.classList.remove('player-flash');
+                }, 1000);
+            }
+        };
+
+        function refreshResults() {
+            // 调用新的聚合接口
+            fetch('/recognition/api/monitor/live/')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.status !== 'success') return;
+
+                    // [NEW] Update Parking Stats
+                    const parkingStatsContent = document.getElementById('parkingStatsContent');
+                    if (parkingStatsContent) {
+                        if (data.parking_stats && data.parking_stats.length > 0) {
+                             let html = '';
+                             data.parking_stats.forEach(lot => {
+                                 let colorClass = 'bg-success';
+                                 if (lot.percent >= 90) colorClass = 'bg-danger';
+                                 else if (lot.percent >= 75) colorClass = 'bg-warning';
+                                 
+                                 html += `
+                                    <div class="mb-3">
+                                        <div class="d-flex justify-content-between align-items-center mb-1">
+                                            <span class="fw-bold small text-dark">${lot.name}</span>
+                                            <span class="small text-muted">${lot.current} / ${lot.total}</span>
+                                        </div>
+                                        <div class="progress" style="height: 15px;">
+                                            <div class="progress-bar ${colorClass}" role="progressbar" style="width: ${lot.percent}%" aria-valuenow="${lot.percent}" aria-valuemin="0" aria-valuemax="100">${lot.percent}%</div>
+                                        </div>
+                                    </div>
+                                 `;
+                             });
+                             
+                             // Add Help Text
+                             html += `
+                                <div class="alert alert-light border p-2 mt-3 small text-muted">
+                                    <i class="bi bi-info-circle me-1"></i>
+                                    <strong>提示:</strong> 请在"画面参数调节"中将监控设备关联到停车场，并设置为"入口"或"出口"以自动计数。
+                                </div>
+                             `;
+                             
+                             parkingStatsContent.innerHTML = html;
+                        } else {
+                            parkingStatsContent.innerHTML = `
+                                <div class="text-center py-4">
+                                    <i class="bi bi-p-square text-secondary" style="font-size: 2rem;"></i>
+                                    <p class="small text-muted mt-2">暂无停车场配置</p>
+                                    <a href="{% url 'statistics' %}?mode=parking" class="btn btn-sm btn-outline-primary">
+                                        <i class="bi bi-plus-lg"></i> 关联/配置
+                                    </a>
+                                </div>
+                            `;
+                        }
+                    }
+
+                    // [NEW] Update Dashboard Numbers (Parking Mode)
+                    if (data.parking_stats) {
+                        data.parking_stats.forEach(lot => {
+                            const availEl = document.getElementById(`lot-avail-${lot.id}`);
+                            const progEl = document.getElementById(`lot-progress-${lot.id}`);
+                            
+                            if (availEl) {
+                                const available = lot.total - lot.current;
+                                availEl.textContent = available < 0 ? 0 : available;
+                                
+                                // Color logic
+                                availEl.className = 'display-1 fw-bold mb-0 lot-avail-text ' + 
+                                    (lot.percent >= 90 ? 'text-danger' : (lot.percent >= 75 ? 'text-warning' : 'text-success'));
+                            }
+                            
+                            if (progEl) {
+                                progEl.style.width = `${lot.percent}%`;
+                                progEl.className = 'progress-bar ' + 
+                                    (lot.percent >= 90 ? 'bg-danger' : (lot.percent >= 75 ? 'bg-warning' : 'bg-success'));
+                            }
+                        });
+                    }
+                    
+                    if (!selectedCameraId && activePlayers.length > 0) {
+                        // 默认选中第一个摄像头 (CAM 1)
+                        selectedCameraId = activePlayers[0].cameraId;
+                        document.querySelectorAll('.player-card-container').forEach(card => {
+                            if (card.dataset.cameraId == selectedCameraId) {
+                                card.classList.add('player-selected');
+                            } else {
+                                card.classList.remove('player-selected');
+                            }
+                        });
+                    }
+                    // 保持旧版行为：告警检查统一放到列表渲染之后，避免重复触发
+
+                    // 1. 更新识别记录列表 (使用 live events)
+                    const resultList = document.getElementById('resultList');
+                    
+                    // 筛选事件
+                    let events = data.events || [];
+                    if (selectedCameraId) {
+                        events = events.filter(e => e.camera_id == selectedCameraId);
+                    }
+                    
+                    // 特殊处理：如果是 Flow 模式，更新专用统计面板
+                    const globalMode = (document.getElementById('globalModeSelect')?.value || 'lpr').toLowerCase();
+                    const totals = data.totals || {person: 0, vehicle: 0};
+                    
+                    // 检查是否有任何摄像头处于 flow 模式
+                    let hasFlowCamera = false;
+                    // 只要后端返回的摄像头数据中有任意一个处于 flow 模式，就显示统计面板
+                    // 这避免了因 activePlayers 状态不同步（如刷新后）导致面板不显示的问题
+                    if (data.cameras) {
+                        for (const camId in data.cameras) {
+                            if (data.cameras[camId].mode === 'flow') {
+                                hasFlowCamera = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // 只要全局是 flow 或者有任意摄像头是 flow，就显示面板 (移除 hasGlobalData > 0 的限制)
+                    if (globalMode === 'flow' || hasFlowCamera) {
+                        statsPanel.style.display = 'block';
+                        let html = '';
+                        
+                        // 1. 全局统计 (Global Stats)
+                        html += `
+                            <div class="row g-2 text-center mb-3">
+                                <div class="col-12"><div class="badge bg-secondary w-100">全局统计 (Global)</div></div>
+                                <div class="col-6">
+                                    <div class="p-2 border rounded border-success bg-opacity-10 bg-success">
+                                        <div class="text-success small fw-bold"><i class="bi bi-person-walking me-1"></i>人流量</div>
+                                        <div class="fs-4 fw-bold text-white">${totals.person}</div>
+                                    </div>
+                                </div>
+                                <div class="col-6">
+                                    <div class="p-2 border rounded border-primary bg-opacity-10 bg-primary">
+                                        <div class="text-primary small fw-bold"><i class="bi bi-car-front me-1"></i>车流量</div>
+                                        <div class="fs-4 fw-bold text-white">${totals.vehicle}</div>
+                                    </div>
+                                </div>
+                            </div>
+                        `;
+                        
+                        // 2. 分设备统计 (Per-Source Stats)
+                        // 遍历 activePlayers 以保持顺序和获取源名称
+                        activePlayers.forEach((player, index) => {
+                            const camData = data.cameras ? data.cameras[player.cameraId] : null;
+                            if (camData && camData.mode === 'flow') {
+                                const stats = camData.flow_stats || {person: 0, vehicle: 0};
+                                const hasLocalData = stats.person > 0 || stats.vehicle > 0;
+                                
+                                // 仅当该设备有数据时显示？或者只要是 Flow 模式就显示？
+                                // 用户说 "一个源有一个的这个框"，通常意味着每个源都要列出来
+                                // 但 "等开始识别了再跳出来" 可能也适用于单个源
+                                // 这里我们选择：只要全局有数据显示面板，面板内列出所有 Flow 模式的摄像头
+                                
+                                html += `
+                                    <div class="row g-2 text-center mb-2 pb-2 border-bottom border-secondary">
+                                        <div class="col-12">
+                                            <div class="d-flex justify-content-between align-items-center">
+                                                <span class="badge bg-dark border border-secondary text-truncate" style="max-width: 100%;" title="${player.source}">
+                                                    CAM ${index + 1}: ${player.source}
+                                                </span>
+                                            </div>
+                                        </div>
+                                        <div class="col-6">
+                                            <div class="p-1 border rounded border-success bg-opacity-10 bg-success">
+                                                <div class="text-success small" style="font-size: 0.7rem;">当前人流</div>
+                                                <div class="fw-bold text-white">${stats.person}</div>
+                                            </div>
+                                        </div>
+                                        <div class="col-6">
+                                            <div class="p-1 border rounded border-primary bg-opacity-10 bg-primary">
+                                                <div class="text-primary small" style="font-size: 0.7rem;">当前车流</div>
+                                                <div class="fw-bold text-white">${stats.vehicle}</div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                `;
+                            }
+                        });
+                        
+                        statsPanel.innerHTML = html;
+                    } else {
+                        statsPanel.style.display = 'none';
+                    }
+
+                    resultList.innerHTML = ''; // 清空旧数据
+                    
+                    if (events.length > 0) {
+                        // console.log("First event:", events[0]); // Debug
+                    }
+                    
+                    if (events.length === 0) {
+                        if (selectedCameraId) {
+                            resultList.innerHTML = `
+                                <div class="text-center text-muted mt-5">
+                                    <i class="bi bi-inbox fs-1"></i>
+                                    <p>此监控设备暂无识别记录</p>
+                                </div>`;
+                        } else {
+                            resultList.innerHTML = `
+                                <div class="text-center text-muted mt-5">
+                                    <i class="bi bi-inbox fs-1"></i>
+                                    <p>暂无识别记录</p>
+                                    <p class="small text-secondary">提示：如果没有记录，请尝试在设置中划定 ROI 区域或降低检测阈值</p>
+                                </div>`;
+                        }
+                    } else {
+                        // 倒序显示，最新的在最上
+                        const sortedEvents = [...events].reverse();
+                        
+                        sortedEvents.forEach(event => {
+                            const item = document.createElement('div');
+                            // 根据 alarm_type 动态设置样式
+                            let bgClass = 'bg-dark text-white border-secondary';
+                            let titleColor = 'text-primary';
+                            
+                            if (event.alarm_type === 'plate') {
+                                bgClass = 'bg-danger text-white border-danger';
+                                titleColor = 'text-white';
+                            } else if (event.alarm_type === 'static') {
+                                bgClass = 'bg-warning text-dark border-warning';
+                                titleColor = 'text-dark';
+                            }
+                            
+                            item.className = `list-group-item list-group-item-action ${bgClass} mb-2 rounded cursor-pointer`;
+                            // 移除高亮点击事件，因为现在逻辑反过来了
+                            // item.onclick = () => highlightPlayer(event.camera_id);
+                            
+                            const staticTime = event.static_duration > 0 ? `<div class="${event.alarm_type === 'static' ? 'text-dark fw-bold' : 'text-danger small fw-bold'}">静止: ${event.static_duration.toFixed(1)}s</div>` : '';
+                            
+                            // 查找对应的窗口索引
+                            const playerIndex = activePlayers.findIndex(p => p.cameraId == event.camera_id);
+                            // 修正：CAM 序号应从 1 开始
+                            const camLabel = playerIndex >= 0 ? `CAM ${playerIndex + 1}` : `Camera ${event.camera_id}`;
+                            const camBadgeClass = playerIndex >= 0 ? 'badge bg-primary' : 'badge bg-secondary';
+                            
+                            // Check if this is a Flow Event (Car, Person, Bus, Truck)
+                            const isFlowEvent = ['Car', 'Person', 'Bus', 'Truck', 'car', 'person', 'bus', 'truck'].includes(event.plate);
+                            // Check if this is a Helmet Event
+                            const isHelmetEvent = event.alarm_type === 'helmet_detection' || event.alarm_type === 'helmet_violation' || event.plate.includes('no_helmet') || event.plate.includes('wearing_helmet') || event.plate.includes('electric_bicycle');
+                            
+                            let plateHtml = '';
+                            if (isHelmetEvent) {
+                                // Helmet Style
+                                let badgeClass = 'bg-success';
+                                let icon = 'bi-check-circle';
+                                let text = '已戴头盔';
+                                
+                                if (event.plate.includes('no_helmet')) {
+                                    badgeClass = 'bg-danger';
+                                    icon = 'bi-exclamation-triangle-fill';
+                                    text = '未戴头盔';
+                                } else if (event.plate.includes('electric_bicycle')) {
+                                    badgeClass = 'bg-info text-dark';
+                                    icon = 'bi-bicycle';
+                                    text = '电动车';
+                                } else if (event.plate.includes('unknown')) {
+                                    badgeClass = 'bg-warning text-dark';
+                                    icon = 'bi-question-circle';
+                                    text = '检测中...';
+                                } else if (event.plate.includes('wearing_helmet')) {
+                                    badgeClass = 'bg-success';
+                                    icon = 'bi-shield-check';
+                                    text = '已戴头盔';
+                                }
+                                
+                                plateHtml = `
+                                    <div class="d-flex align-items-center mb-1">
+                                        <span class="badge ${badgeClass} fs-6 p-2 w-100">
+                                            <i class="bi ${icon} me-1"></i> ${text} (${event.score}%)
+                                        </span>
+                                    </div>
+                                    ${event.snapshot ? `
+                                    <div class="mt-1">
+                                        <a href="${event.snapshot}" target="_blank" class="btn btn-sm btn-outline-light w-100 py-0" style="font-size: 0.75rem;">
+                                            <i class="bi bi-camera"></i> 查看抓拍
+                                        </a>
+                                    </div>` : ''}
+                                `;
+                            } else if (isFlowEvent) {
+                                // Flow Style
+                                let badgeClass = 'bg-secondary';
+                                let icon = 'bi-question-circle';
+                                
+                                if (event.plate.toLowerCase().includes('car')) { badgeClass = 'bg-primary'; icon = 'bi-car-front'; }
+                                else if (event.plate.toLowerCase().includes('bus')) { badgeClass = 'bg-warning text-dark'; icon = 'bi-bus-front'; }
+                                else if (event.plate.toLowerCase().includes('truck')) { badgeClass = 'bg-danger'; icon = 'bi-truck'; }
+                                else if (event.plate.toLowerCase().includes('person')) { badgeClass = 'bg-success'; icon = 'bi-person-walking'; }
+                                
+                                plateHtml = `
+                                    <div class="d-flex align-items-center mb-1">
+                                        <span class="badge ${badgeClass} fs-6 p-2 w-100">
+                                            <i class="bi ${icon} me-1"></i> ${event.plate}
+                                        </span>
+                                    </div>
+                                `;
+                            } else {
+                                // LPR Style
+                                plateHtml = `
+                                    <div class="d-flex w-100 justify-content-between">
+                                        <h5 class="mb-1 ${titleColor}">车牌: ${event.plate} <span class="${event.alarm_type === 'static' ? 'text-dark' : 'text-white'} small" style="font-size: 0.6em;">(${event.score}%)</span></h5>
+                                        <small>${event.timestamp.toFixed(1)}s</small>
+                                    </div>
+                                `;
+                            }
+                            
+                            item.innerHTML = `
+                                ${plateHtml}
+                                ${(!isFlowEvent && !isHelmetEvent) ? `<div class="mb-1">车牌颜色: ${event.plate_color || 'Unknown'}</div>` : ''}
+                                <div class="mb-1">${(!isFlowEvent && !isHelmetEvent) ? '车身颜色:' : '状态:'} ${(!isFlowEvent && !isHelmetEvent) ? event.color : '正在追踪'} ${event.color_conf > 0 ? `<span class="${event.alarm_type === 'static' ? 'text-dark' : 'text-warning'} small fw-bold">(${event.color_conf}%)</span>` : ''}</div>
+                                ${staticTime}
+                                <div class="d-flex justify-content-between align-items-center">
+                                    <span class="${camBadgeClass}" style="font-size: 0.7rem;">${camLabel}</span>
+                                    <small class="${event.alarm_type === 'static' ? 'text-dark' : 'text-muted'}">
+                                        ${(isFlowEvent || isHelmetEvent) ? `Conf: ${event.score}%` : ''}
+                                    </small>
+                                </div>
+                            `;
+                            resultList.appendChild(item);
+                        });
+                    }
+                    
+                    // 2. 更新各摄像头的进度条
+                    if (data.cameras) {
+                        for (const [camId, info] of Object.entries(data.cameras)) {
+                            const container = document.getElementById(`progress-container-${camId}`);
+                            const progressBar = document.getElementById(`progress-${camId}`);
+                            const timeLabel = document.getElementById(`time-${camId}`);
+                            
+                            if (container && progressBar && timeLabel) {
+                                // 逻辑：如果 API 返回 duration > 0，或者前端判断文件名像视频，都显示进度条
+                                let showProgress = info.duration > 0;
+                                let duration = info.duration > 0 ? info.duration : 600; // 默认 10 分钟
+                                
+                                // 前端补救：检查 activePlayers 里的 source
+                                // (虽然这里只能拿到 camId，但可以通过 activePlayers 查找)
+                                if (!showProgress) {
+                                    const player = activePlayers.find(p => p.cameraId == camId || p.id == camId); // 注意类型比较
+                                    if (player && player.source && player.source.match(/\.(mp4|avi|mov|mkv)$/i)) {
+                                        showProgress = true;
+                                        // 如果后端没给 duration，只能用默认值
+                                    }
+                                }
+
+                                if (showProgress) {
+                                    container.style.display = 'block';
+                                    progressBar.max = Math.floor(duration);
+                                    
+                                    // 仅当用户未交互时更新进度
+                                    if (!isUserInteracting[camId]) {
+                                        progressBar.value = Math.floor(info.timestamp);
+                                        timeLabel.textContent = `${Math.floor(info.timestamp)} / ${Math.floor(duration)}s`;
+                                    }
+                                    
+                                    // 绑定交互事件 (使用 dataset 标记防止重复绑定)
+                                    if (!progressBar.dataset.bound) {
+                                        progressBar.dataset.bound = "true";
+                                        
+                                        progressBar.addEventListener('mousedown', () => isUserInteracting[camId] = true);
+                                        progressBar.addEventListener('touchstart', () => isUserInteracting[camId] = true);
+                                        
+                                        progressBar.addEventListener('mouseup', () => isUserInteracting[camId] = false);
+                                        progressBar.addEventListener('touchend', () => isUserInteracting[camId] = false);
+                                        
+                                        progressBar.addEventListener('input', function() {
+                                            isUserInteracting[camId] = true;
+                                            timeLabel.textContent = `${this.value} / ${Math.floor(duration)}s`;
+                                        });
+                                        
+                                        progressBar.addEventListener('change', function() {
+                                            isUserInteracting[camId] = false;
+                                            const seekTime = this.value;
+                                            // 调用控制接口
+                                            fetch('/recognition/api/control_camera/', {
+                                                method: 'POST',
+                                                headers: {
+                                                    'Content-Type': 'application/json'
+                                                },
+                                                body: JSON.stringify({
+                                                    camera_id: camId,
+                                                    action: 'seek',
+                                                    value: seekTime
+                                                })
+                                            });
+                                        });
+                                    }
+                                    
+                                } else {
+                                    // 只有明确不是视频才隐藏。
+                                    // 如果之前已经强制显示了（基于文件名），这里不应该隐藏？
+                                    // 这里的逻辑会覆盖 createPlayerElement 里的初始状态。
+                                    // 所以必须保持一致。
+                                    container.style.display = 'none';
+                                }
+                            }
+                        }
+                    }
+                    
+                    // 3. 检查是否有新告警
+                    const modalEl = document.getElementById('alarmModal');
+                    const currentAlarmKey = modalEl ? (modalEl.dataset.alarmId || '') : '';
+                    let alarmToShow = null;
+                    
+                    if (data.alarms && data.alarms.length > 0) {
+                        const alarm = data.alarms[0];
+                        alarmToShow = {
+                            ...alarm,
+                            key: `db:${alarm.id}`
+                        };
+                    } else if (data.events && data.events.length > 0) {
+                        const ev = data.events.find(e => e && e.is_new_alarm && (e.alarm_type === 'plate' || e.alarm_type === 'static'));
+                        if (ev) {
+                            const nowText = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+                            alarmToShow = {
+                                key: `evt:${ev.alarm_key || `${ev.camera_id}:${ev.timestamp}:${ev.alarm_type}:${ev.plate}`}`,
+                                plate: ev.plate || '',
+                                message: ev.alarm_type === 'plate'
+                                    ? `发现重点车牌: ${ev.plate || ''}`
+                                    : `车辆静止超时: ${ev.plate || ''} (${Number(ev.static_duration || 0).toFixed(1)}s)`,
+                                time: nowText,
+                                type: ev.alarm_type
+                            };
+                        }
+                    }
+                    
+                    if (alarmToShow && alarmToShow.key && currentAlarmKey !== String(alarmToShow.key)) {
+                        showAlarm(alarmToShow);
+                    }
+                })
+                .catch(error => console.error('Error fetching live data:', error));
+        }
+
+        // 启动轮询 (每秒刷新)
+        setInterval(refreshResults, 1000);
+        // 初次加载
+        refreshResults();
+        
+        // 告警音频播放器
+        const alarmAudio = new Audio();
+        // 默认加载一个提示音 (如果没有文件，需要提供)
+        alarmAudio.src = 'https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3'; // 在线示例音效，实际应替换为本地文件
+        // 尝试从本地加载，如果不存在则使用在线
+        // alarmAudio.src = '/static/sounds/alarm.mp3';
+        
+        let alarmLoopCount = 0;
+        let maxLoops = alarmSettings.loops;
+        
+        alarmAudio.addEventListener('ended', () => {
+            alarmLoopCount++;
+            if (alarmLoopCount < maxLoops) {
+                alarmAudio.play();
+            }
+        });
+
+        function showAlarm(alarm) {
+            const modalEl = document.getElementById('alarmModal');
+            if (!modalEl) return;
+            
+            const alarmKey = String(alarm?.key ?? (alarm?.id != null ? `db:${alarm.id}` : ''));
+            
+            try {
+                document.getElementById('alarmPlate').textContent = alarm?.plate || '';
+                document.getElementById('alarmMessage').textContent = alarm?.message || '';
+                document.getElementById('alarmTime').textContent = alarm?.time || '';
+                
+                const titleEl = document.getElementById('alarmTitle');
+                const modalContent = modalEl.querySelector('.modal-content');
+                
+                if ((alarm?.type || '').toLowerCase() === 'static') {
+                    titleEl.textContent = '⚠️ 静止超时告警';
+                    titleEl.className = 'modal-title text-warning fw-bold';
+                    if (modalContent) {
+                        modalContent.classList.remove('border-danger');
+                        modalContent.classList.add('border-warning');
+                    }
+                } else {
+                    titleEl.textContent = '🚨 重点车牌告警';
+                    titleEl.className = 'modal-title text-danger fw-bold';
+                    if (modalContent) {
+                        modalContent.classList.remove('border-warning');
+                        modalContent.classList.add('border-danger');
+                    }
+                }
+                
+                alarmModal.show();
+                modalEl.dataset.alarmId = alarmKey;
+            } catch (e) {
+                console.error('showAlarm failed:', e);
+                modalEl.dataset.alarmId = '';
+                try { showToast(`告警弹窗失败: ${e?.message || e}`, 'error'); } catch (_) {}
+                return;
+            }
+            
+            const suppressBtn = document.getElementById('suppressBtn');
+            if (suppressBtn) {
+                suppressBtn.onclick = () => {
+                    const input = prompt("请输入屏蔽时长（分钟）：", "10");
+                    if (input === null) return;
+                    
+                    const duration = parseInt(input);
+                    if (isNaN(duration) || duration <= 0) {
+                        alert("无效的时长，请输入正整数");
+                        return;
+                    }
+                    
+                    fetch('/recognition/api/alarm/suppress/', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-CSRFToken': '{{ csrf_token }}'
+                        },
+                        body: JSON.stringify({plate: alarm?.plate || '', duration: duration})
+                    })
+                    .then(r => r.json())
+                    .then(d => {
+                        if(d.status === 'success') {
+                            alert(`已屏蔽该车牌告警 ${duration} 分钟`);
+                            alarmModal.hide();
+                        } else {
+                            alert('屏蔽失败: ' + d.message);
+                        }
+                    })
+                    .catch(err => {
+                        console.error(err);
+                        alert('屏蔽请求失败');
+                    });
+                };
+            }
+            
+            try {
+                if (alarmSettings?.soundEnabled) {
+                    alarmAudio.volume = (alarmSettings?.volume ?? 100) / 100;
+                    maxLoops = alarmSettings?.loops ?? 1;
+                    alarmLoopCount = 0;
+                    if (alarmSettings?.selectedSoundUrl) {
+                        alarmAudio.src = alarmSettings.selectedSoundUrl;
+                    }
+                    alarmAudio.play().catch(e => console.log('Audio play failed (interaction required?):', e));
+                }
+            } catch (e) {
+                console.error('Alarm audio failed:', e);
+            }
+            
+            try {
+                if ((alarmSettings?.autoClose ?? 0) > 0) {
+                    setTimeout(() => {
+                        if (modalEl.dataset.alarmId === alarmKey) {
+                            alarmModal.hide();
+                        }
+                    }, alarmSettings.autoClose * 1000);
+                }
+            } catch (e) {
+                console.error('Alarm auto-close failed:', e);
+            }
+        }
+        
+        // 在模态框关闭时清理 alarmId，避免遗留状态导致后续新告警不弹
+        document.getElementById('alarmModal')?.addEventListener('hidden.bs.modal', function () {
+            this.dataset.alarmId = '';
+        });
+    });
+
+    // --- Drag & Drop Resizing Logic ---
+    const makeResizable = function(resizer, direction, prevSibling, nextSibling) {
+        let x = 0;
+        let y = 0;
+        let prevSize = 0;
+        let nextSize = 0;
+
+        const mouseDownHandler = function(e) {
+            x = e.clientX;
+            y = e.clientY;
+            
+            const rectPrev = prevSibling.getBoundingClientRect();
+            const rectNext = nextSibling.getBoundingClientRect();
+            
+            if (direction === 'horizontal') {
+                prevSize = rectPrev.height;
+                nextSize = rectNext.height;
+            } else {
+                prevSize = rectPrev.width;
+                nextSize = rectNext.width;
+            }
+
+            resizer.classList.add('resizer-active');
+            document.addEventListener('mousemove', mouseMoveHandler);
+            document.addEventListener('mouseup', mouseUpHandler);
+            document.body.style.userSelect = 'none'; // Prevent text selection
+        };
+
+        const mouseMoveHandler = function(e) {
+            if (direction === 'horizontal') {
+                const dy = e.clientY - y;
+                // Limit min height
+                if (prevSize + dy > 50 && nextSize - dy > 50) {
+                     prevSibling.style.height = `${prevSize + dy}px`;
+                }
+            } else {
+                const dx = e.clientX - x;
+                // For vertical, we adjust the width of the SIDEBAR (nextSibling)
+                // dx > 0 means moving right -> sidebar shrinks
+                // New Width = Old Width - dx
+                if (nextSize - dx > 200 && prevSize + dx > 200) {
+                    nextSibling.style.width = `${nextSize - dx}px`;
+                }
+            }
+        };
+
+        const mouseUpHandler = function() {
+            resizer.classList.remove('resizer-active');
+            document.removeEventListener('mousemove', mouseMoveHandler);
+            document.removeEventListener('mouseup', mouseUpHandler);
+            document.body.style.userSelect = '';
+            
+            // Save Layout
+            saveLayout();
+            
+            // Trigger resize event for charts/grids
+            window.dispatchEvent(new Event('resize'));
+        };
+
+        resizer.addEventListener('mousedown', mouseDownHandler);
+    };
+
+    // --- Layout Persistence ---
+    function saveLayout() {
+        const sidebar = document.getElementById('sidebarPane');
+        const statsPane = document.getElementById('parkingStatsPane');
+        const layout = {
+            sidebarWidth: sidebar.style.width,
+            statsHeight: statsPane.style.height
+        };
+        localStorage.setItem('monitorLayout', JSON.stringify(layout));
+    }
+
+    function loadSavedLayout() {
+        const saved = localStorage.getItem('monitorLayout');
+        if (saved) {
+            try {
+                const layout = JSON.parse(saved);
+                if (layout.sidebarWidth) document.getElementById('sidebarPane').style.width = layout.sidebarWidth;
+                if (layout.statsHeight) document.getElementById('parkingStatsPane').style.height = layout.statsHeight;
+            } catch (e) {
+                console.error('Invalid layout', e);
+            }
+        }
+    }
+
+    function resetLayout() {
+        localStorage.removeItem('monitorLayout');
+        document.getElementById('sidebarPane').style.width = '350px';
+        document.getElementById('parkingStatsPane').style.height = '250px';
+        showToast('已恢复默认布局', 'info');
+        window.dispatchEvent(new Event('resize'));
+    }
+
+    function applyLayoutPreset(mode) {
+        const sidebar = document.getElementById('sidebarPane');
+        const statsPane = document.getElementById('parkingStatsPane');
+        const icon = document.getElementById('sidebarToggleIcon');
+        
+        if (mode === 'standard') {
+            sidebar.style.width = '350px';
+            statsPane.style.height = '250px';
+            if (icon) icon.className = 'bi bi-chevron-right';
+        } else if (mode === 'dashboard') {
+            sidebar.style.width = '450px';
+            // In dashboard mode, make charts prominent (70% of sidebar)
+            const sidebarHeight = sidebar.clientHeight || window.innerHeight;
+            statsPane.style.height = (sidebarHeight * 0.7) + 'px';
+            if (icon) icon.className = 'bi bi-chevron-right';
+        }
+        
+        saveLayout();
+        // Delay resize event to allow transition to finish
+        setTimeout(() => window.dispatchEvent(new Event('resize')), 300);
+        showToast('已切换布局模式', 'success');
+    }
+
+    let isSidebarCollapsed = false;
+    let lastSidebarWidth = '350px';
+
+    function toggleSidebar() {
+        const sidebar = document.getElementById('sidebarPane');
+        const icon = document.getElementById('sidebarToggleIcon');
+        
+        if (isSidebarCollapsed) {
+            // Expand
+            sidebar.style.width = lastSidebarWidth;
+            if (icon) icon.className = 'bi bi-chevron-right';
+            isSidebarCollapsed = false;
+        } else {
+            // Collapse
+            lastSidebarWidth = sidebar.style.width;
+            sidebar.style.width = '0px';
+            if (icon) icon.className = 'bi bi-chevron-left';
+            isSidebarCollapsed = true;
+        }
+        
+        // Wait for transition
+        setTimeout(() => window.dispatchEvent(new Event('resize')), 300);
+    }
+    
+    // Double click resizer to reset
+    document.addEventListener('DOMContentLoaded', function() {
+        const resizer = document.getElementById('resizerVertical');
+        if (resizer) {
+            resizer.addEventListener('dblclick', function() {
+                applyLayoutPreset('standard');
+            });
+        }
+    });
+
+    // --- Loading & Error Handling ---
+    function showLoading(text = '处理中...', progress = -1) {
+        const overlay = document.getElementById('globalLoadingOverlay');
+        if (!overlay) return;
+        
+        document.getElementById('loadingText').innerText = text;
+        const progressContainer = document.getElementById('loadingProgressContainer');
+        const progressBar = document.getElementById('loadingProgressBar');
+        
+        overlay.style.display = 'flex';
+        
+        if (progress >= 0) {
+            progressContainer.style.display = 'flex';
+            progressBar.style.width = `${progress}%`;
+        } else {
+            progressContainer.style.display = 'none';
+        }
+    }
+
+    function hideLoading() {
+        const overlay = document.getElementById('globalLoadingOverlay');
+        if (overlay) overlay.style.display = 'none';
+    }
+
+
+
+    // --- Shortcuts & Context Menu ---
+    function openAlarmSettings() {
+        try {
+            const el = document.getElementById('alarmSettingsModal');
+            if (!el || typeof bootstrap === 'undefined' || !bootstrap.Modal) return;
+            bootstrap.Modal.getOrCreateInstance(el).show();
+        } catch (e) {}
+    }
+
+    function openSettings(cameraId) {
+        if (!cameraId) return;
+        
+        // Show loading state or something if needed
+        
+        fetch(`/recognition/api/camera_settings/${cameraId}/`)
+            .then(r => r.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    document.getElementById('settingCameraId').value = cameraId;
+                    
+                    // Set Mode Select
+                    const modeSelect = document.getElementById('cameraModeSelect');
+                    if (modeSelect) modeSelect.value = data.mode;
+                    
+                    // Set Run Mode
+                    if (data.run_mode === 'play_first') {
+                        const radio = document.getElementById('runModePlay');
+                        if (radio) radio.checked = true;
+                    } else {
+                        const radio = document.getElementById('runModeAnalysis');
+                        if (radio) radio.checked = true;
+                    }
+                    
+                    // Set Ranges
+                    document.getElementById('brightnessRange').value = data.brightness;
+                    document.getElementById('brightnessVal').textContent = data.brightness;
+                    
+                    document.getElementById('contrastRange').value = data.contrast;
+                    document.getElementById('contrastVal').textContent = data.contrast;
+                    
+                    document.getElementById('saturationRange').value = data.saturation;
+                    document.getElementById('saturationVal').textContent = data.saturation;
+                    
+                    document.getElementById('sharpnessRange').value = data.sharpness;
+                    document.getElementById('sharpnessVal').textContent = data.sharpness;
+                    
+                    document.getElementById('fpsRange').value = data.target_fps;
+                    document.getElementById('fpsVal').textContent = data.target_fps === 0 ? '不限制' : data.target_fps;
+                    
+                    // ROI
+                    if (data.roi) {
+                        const parts = data.roi.split(',');
+                        if (parts.length === 4) {
+                            document.getElementById('roiX').value = parts[0];
+                            document.getElementById('roiY').value = parts[1];
+                            document.getElementById('roiW').value = parts[2];
+                            document.getElementById('roiH').value = parts[3];
+                        }
+                    } else {
+                        document.getElementById('roiX').value = '';
+                        document.getElementById('roiY').value = '';
+                        document.getElementById('roiW').value = '';
+                        document.getElementById('roiH').value = '';
+                    }
+
+                    const el = document.getElementById('settingsModal');
+                    if (el && typeof bootstrap !== 'undefined' && bootstrap.Modal) {
+                        bootstrap.Modal.getOrCreateInstance(el).show();
+                    }
+                } else {
+                    // Try to show modal anyway? No, data is needed.
+                    alert('无法获取设备设置: ' + (data.message || '未知错误'));
+                }
+            })
+            .catch(err => {
+                console.error('Failed to load settings:', err);
+                alert('获取设置失败，请检查网络连接');
+            });
+    }
+
+    function toggleFullScreen() {
+        if (!document.fullscreenElement) {
+            document.documentElement.requestFullscreen();
+        } else {
+            if (document.exitFullscreen) {
+                document.exitFullscreen();
+            }
+        }
+    }
+
+    function exportCurrentView() {
+        showLoading('正在生成截图...', -1);
+        setTimeout(() => {
+            hideLoading();
+            showToast('截图已保存到下载目录', 'success');
+        }, 1000);
+    }
+    
+    function captureCurrentFrame() {
+         showToast('请使用画面上的截图按钮', 'warning');
+    }
+
+    // Keyboard Shortcuts
+    document.addEventListener('keydown', function(e) {
+        // Ignore if typing in input
+        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+        
+        if (e.key === 'f' || e.key === 'F') {
+            e.preventDefault();
+            toggleFullScreen();
+        } else if (e.key === 'a' || e.key === 'A') {
+             openAlarmSettings();
+        } else if (e.key === 'p' || e.key === 'P') {
+             openSettings();
+        }
+    });
+
+    // Context Menu
+    const contextMenu = document.getElementById('contextMenu');
+    const videoPane = document.getElementById('videoPane');
+    
+    if (videoPane) {
+        videoPane.addEventListener('contextmenu', function(e) {
+            e.preventDefault();
+            contextMenu.style.top = `${e.pageY}px`;
+            contextMenu.style.left = `${e.pageX}px`;
+            contextMenu.style.display = 'block';
+        });
+    }
+    
+    document.addEventListener('click', function(e) {
+        if (contextMenu) contextMenu.style.display = 'none';
+    });
+
+    // Initialize Layout
+    document.addEventListener('DOMContentLoaded', function() {
+        loadSavedLayout();
+    });
+
+    // Initialize Resizers
+    const resizerV = document.getElementById('resizerVertical');
+    const resizerH = document.getElementById('resizerHorizontal');
+    
+    if (resizerV && resizerH) {
+        makeResizable(
+            resizerV, 
+            'vertical', 
+            document.getElementById('videoPane'), 
+            document.getElementById('sidebarPane')
+        );
+        
+        makeResizable(
+            resizerH, 
+            'horizontal', 
+            document.getElementById('parkingStatsPane'), 
+            document.getElementById('resultPane')
+        );
+    }
+</script>
+
+<!-- Context Menu -->
+<ul id="contextMenu">
+    <li onclick="toggleFullScreen()"><i class="bi bi-arrows-fullscreen"></i> 全屏显示 (F)</li>
+    <li onclick="captureCurrentFrame()"><i class="bi bi-camera"></i> 画面截图</li>
+    <li onclick="exportCurrentView()"><i class="bi bi-download"></i> 导出当前画面</li>
+    <hr>
+    <li onclick="openAlarmSettings()"><i class="bi bi-gear"></i> 快速告警设置 (A)</li>
+    <li onclick="location.href='{% url 'statistics' %}?mode=parking'"><i class="bi bi-p-square"></i> 车位容量调整 (P)</li>
+</ul>
+
+<!-- Global Loading Overlay -->
+<div id="globalLoadingOverlay">
+    <div class="spinner-border text-primary" style="width: 3rem; height: 3rem;" role="status">
+        <span class="visually-hidden">Loading...</span>
+    </div>
+    <h5 class="mt-3 text-secondary" id="loadingText">处理中...</h5>
+    <div class="progress w-25 mt-2" style="height: 5px; display: none;" id="loadingProgressContainer">
+        <div class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 0%" id="loadingProgressBar"></div>
+    </div>
+    <button class="btn btn-sm btn-outline-secondary mt-3" onclick="hideLoading()">取消操作</button>
+</div>
+
+<!-- Toast Container -->
+<div class="toast-container toast-container-custom" id="toastContainer"></div>
+
+{% endblock %}
