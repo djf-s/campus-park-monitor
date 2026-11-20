@@ -1,9 +1,10 @@
 from datetime import datetime
+import logging
+import uuid
+
 import cv2
 import torch
 import numpy as np
-from pathlib import Path
-import sys
 import os
 import time
 import re
@@ -11,8 +12,11 @@ import random
 import threading
 import queue
 from django.utils import timezone
-from django.db import transaction
-from recognition.models import RecognitionEvent, MonitorCamera, AlarmRule, AlarmEvent, AlarmSuppression
+from django.db import close_old_connections, transaction
+from recognition.models import (
+    AlarmEvent, AlarmRule, AlarmSuppression, HelmetViolation,
+    MonitorCamera, RecognitionEvent, TrafficFlowStat,
+)
 from django.conf import settings
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -20,24 +24,23 @@ try:
 except Exception:
     _PIL_AVAILABLE = False
 
-# 将核心算法目录加入系统路径，以便导入模块
-CORE_DIR = Path(__file__).resolve().parent
-sys.path.append(str(CORE_DIR))
-
-from .models.experimental import attempt_load
-from .utils.general import check_img_size, non_max_suppression, non_max_suppression_face, scale_coords, scale_coords_landmarks
+from .model_loader import CORE_DIR, ModelLoader
+from .utils.general import non_max_suppression_face, scale_coords
 from .utils.datasets import letterbox
-from .plate_recognition.plate_rec import get_plate_result, allFilePath, init_model, cv_imread
-from .plate_recognition.double_plate_split_merge import get_split_merge
-from .plate_recognition.color_rec import plate_color_rec, init_color_model
-from .car_recognition.car_rec import init_car_rec_model, get_color_and_score
-from .model_loader import ModelLoader
-from .helmet_detector import HelmetDetector
+from .plate_recognition.plate_rec import get_plate_result
+from .plate_recognition.color_rec import plate_color_rec
+from .car_recognition.car_rec import get_color_and_score
+from .helmet_detector import detect_coco_objects
+from .iou_tracker import IoUTracker
 from . import global_state
 
 # DeepSort imports
 from .deep_sort_pytorch.utils.parser import get_config
 from .deep_sort_pytorch.deep_sort import DeepSort
+
+
+logger = logging.getLogger(__name__)
+FLOW_VEHICLE_TYPES = {2: 'car', 5: 'bus', 7: 'truck'}
 
 def calculate_iou(box1, box2):
     """
@@ -67,7 +70,6 @@ class VideoProcessor:
         self.current_video_time = 0.0 # 当前视频时间戳(秒)
         self.duration = 0.0         # 视频总时长(秒)
         self.last_detections = []   # 最新检测结果
-        self.mode = 'lpr'           # 默认模式
         
         # 默认运行模式：如果是文件上传任务(camera_id=None)，默认设为 'play_first'；
         # 如果是监控摄像头(camera_id!=None)，默认为 'analysis_first' (或由外部 update_params 设置)
@@ -81,8 +83,8 @@ class VideoProcessor:
         self.current_frame = None   # 缓存当前最新帧
         self.analysis_queue = queue.Queue(maxsize=1) # 异步分析队列 (只保留最新一帧)
         self.latest_analysis_result = None # 异步分析结果缓存
-        self.analysis_thread = threading.Thread(target=self._background_analysis_loop, daemon=True)
-        self.analysis_thread.start()
+        self.analysis_thread = None
+        self._inference_lock = threading.RLock()
         # -----------------------------------------------------
 
         self.source = source_address
@@ -91,8 +93,8 @@ class VideoProcessor:
         self.cap_backend = None
         
         # 使用单例加载模型
-        loader = ModelLoader()
-        models = loader.get_models()
+        self.model_loader = ModelLoader()
+        models = self.model_loader.get_models()
         
         self.device = models['device']
         self.detect_model = models['detect_model']
@@ -106,92 +108,18 @@ class VideoProcessor:
         self.flow_init_error = None
         self.last_flow_save_error = None
         
-        # Helmet Detector
         self.helmet_detector = None
         self.helmet_ready = False
         self.helmet_init_error = None
-        self.helmet_empty_streak = 0
-        self.recent_helmet_violations = [] # [{'box': [x1,y1,x2,y2], 'timestamp': t}, ...]
-        
-        # DeepSort Initialization
-        # Load standard YOLOv5 for flow stats
+        self.recent_helmet_violations = []
+
         try:
-            print("Initializing DeepSort...")
-            self.flow_model = attempt_load(str(CORE_DIR / 'weights/yolov5s.pt'), map_location=self.device)
-            print(f"Flow model loaded: {self.flow_model}")
-            if hasattr(self.flow_model, 'names'):
-                print(f"Model classes: {len(self.flow_model.names)} {self.flow_model.names}")
-            else:
-                print("Model has no 'names' attribute")
-            
-            cfg_path = str(CORE_DIR / 'deep_sort_pytorch/configs/deep_sort.yaml')
-            if not os.path.exists(cfg_path):
-                print(f"Error: DeepSort config not found at {cfg_path}")
-                
-            cfg = get_config()
-            cfg.merge_from_file(cfg_path)
-            
-            # Check for checkpoint
-            ckpt_path = cfg.DEEPSORT.REID_CKPT
-            
-            # Fix path resolution:
-            # The config REID_CKPT is "deep_sort_pytorch/deep_sort/deep/checkpoint/ckpt.t7"
-            # CORE_DIR is ".../recognition/core"
-            # So we just need to join them.
-            real_ckpt_path = str(CORE_DIR / ckpt_path)
-            
-            # If that doesn't exist, try removing the prefix if it was added redundantly in config
-            if not os.path.exists(real_ckpt_path):
-                 # Try alternative: maybe config is relative to deep_sort_pytorch folder?
-                 alt_path = str(CORE_DIR / 'deep_sort_pytorch' / ckpt_path.replace('deep_sort_pytorch/', ''))
-                 if os.path.exists(alt_path):
-                     real_ckpt_path = alt_path
-            
-            if not os.path.exists(real_ckpt_path):
-                 print(f"Error: Checkpoint NOT found at {real_ckpt_path}")
-            else:
-                 print(f"Checkpoint found at {real_ckpt_path}")
-            
-            self.deepsort = DeepSort(
-                real_ckpt_path,
-                max_dist=cfg.DEEPSORT.MAX_DIST,
-                min_confidence=cfg.DEEPSORT.MIN_CONFIDENCE,
-                nms_max_overlap=cfg.DEEPSORT.NMS_MAX_OVERLAP,
-                max_iou_distance=cfg.DEEPSORT.MAX_IOU_DISTANCE,
-                max_age=cfg.DEEPSORT.MAX_AGE,
-                n_init=cfg.DEEPSORT.N_INIT,
-                nn_budget=cfg.DEEPSORT.NN_BUDGET,
-                use_cuda=(str(self.device) != 'cpu')
-            )
-            print("DeepSort initialized successfully")
+            self.flow_model = self.model_loader.get_flow_model()
+            self.deepsort = self._create_flow_tracker()
             self.flow_ready = True
-        except Exception as e:
-            print(f"DeepSort init failed: {e}")
-            import traceback
-            self.flow_init_error = traceback.format_exc().strip()
-            traceback.print_exc()
-            self.flow_model = None
-            self.deepsort = None
-            self.flow_ready = False
-
-        # Mode: 'lpr' or 'flow'
-        # self.mode = 'lpr' (Moved to top)
-        
-        # Load mode from DB if camera_id is provided
-        if self.camera_id:
-            try:
-                from recognition.models import MonitorCamera
-                camera = MonitorCamera.objects.get(id=self.camera_id)
-                if camera.mode:
-                    self.mode = camera.mode
-                    print(f"Loaded mode from DB for Camera {self.camera_id}: {self.mode}")
-            except Exception as e:
-                print(f"Failed to load mode from DB: {e}")
-
-        # Initialize Helmet Detector if mode is 'helmet'
-        # Or lazy load it when switching? Lazy load is better to save VRAM.
-        if self.mode == 'helmet':
-            self._init_helmet_detector()
+        except Exception as exc:
+            self.flow_init_error = str(exc)
+            logger.exception("Could not initialize traffic flow tracking")
 
         self.processed_ids = set() # Track IDs processed in current interval
         self.last_flow_save_time = time.time()
@@ -226,7 +154,6 @@ class VideoProcessor:
         self.img_size = 640
         self.conf_thres = 0.25 # Lowered from 0.45 to 0.25 to improve recall
         self.iou_thres = 0.5
-        # self.last_detections = [] (Moved to top)
         overlay_cfg = getattr(settings, 'LPR_OVERLAY', {})
         self.overlay_font_scale = overlay_cfg.get('font_scale', 0.75)
         self.overlay_line_spacing = overlay_cfg.get('line_spacing', 20)
@@ -268,11 +195,17 @@ class VideoProcessor:
         self.alarm_plates = {}
         self.static_rules = [] # List of (threshold, rule_obj) (Global Rules)
         self.specific_static_rules = {} # Map: normalized_plate -> (threshold, rule_obj)
+        self.last_suppression_update = 0.0
         self._load_alarm_rules()
         self.last_rule_check_time = time.time() # 记录上次检查规则的时间
         
         self.seek_request = None  # 存储 seek 目标（秒）
-        self.stream_generation = 0 # 流生成器代数，用于版本控制
+        self.stream_generation = 0
+        self._stream_condition = threading.Condition()
+        self._stream_thread = None
+        self._stream_viewers = 0
+        self._stream_chunk = None
+        self._stream_sequence = 0
         
         # --- Save/Write Frequency Controls ---
         self.save_min_interval_per_plate = getattr(settings, 'LPR_SAVE_MIN_INTERVAL_PER_PLATE', 30.0)  # seconds
@@ -488,155 +421,64 @@ class VideoProcessor:
             print(f"Failed to update parking lot: {e}")
         return
 
+    def _create_flow_tracker(self):
+        cfg = get_config()
+        cfg.merge_from_file(str(CORE_DIR / 'deep_sort_pytorch/configs/deep_sort.yaml'))
+        params = cfg.DEEPSORT
+        path = CORE_DIR / params.REID_CKPT
+        if not path.is_file():
+            logger.info("Using weight-free IoU tracker (DeepSORT weights are not installed)")
+            return IoUTracker()
+        return DeepSort(
+            str(path),
+            max_dist=params.MAX_DIST,
+            min_confidence=params.MIN_CONFIDENCE,
+            nms_max_overlap=params.NMS_MAX_OVERLAP,
+            max_iou_distance=params.MAX_IOU_DISTANCE,
+            max_age=params.MAX_AGE,
+            n_init=params.N_INIT,
+            nn_budget=params.NN_BUDGET,
+            use_cuda=self.device.type == 'cuda',
+        )
+
     def stop(self):
-        """停止视频流处理"""
-        self.stopped = True
-        self._update_camera_status('offline')
-        print(f"VideoProcessor stopped for {self.camera_id or self.source}")
-        # Flush remaining flow stats
-        if self.mode == 'flow':
+        """停止视频流处理并保存尚未落库的流量。"""
+        with self._inference_lock:
+            self.stopped = True
             self.save_flow_stats()
+        with self._stream_condition:
+            self._stream_condition.notify_all()
+        self._update_camera_status('offline')
+
+    def _write_flow_stats(self, stats, start_time):
+        if not stats['person'] and not stats['vehicle']:
+            return
+        TrafficFlowStat.objects.create(
+            camera_id=self.camera_id,
+            start_time=start_time,
+            end_time=timezone.now(),
+            person_count=stats['person'],
+            vehicle_count=stats['vehicle'],
+            vehicle_types=stats['types'],
+        )
 
     def save_flow_stats(self):
-        """保存流量统计数据到数据库"""
-        # 如果没有数据，不保存
-        if self.current_flow_stats['person'] == 0 and self.current_flow_stats['vehicle'] == 0:
-            return
-
-        try:
-            from recognition.models import TrafficFlowStat
-            from django.conf import settings
-            camera = None
-            if self.camera_id:
-                try:
-                    camera = MonitorCamera.objects.get(id=self.camera_id)
-                except Exception:
-                    pass
-            
-            # 如果是 task (camera_id is None) 或者 camera 存在，都保存
-            # 如果 camera_id 存在但找不到 camera，也保存为 null
-            
-            end_time = timezone.now()
-            # 如果是 flush 调用，可能 last_flow_save_time 到现在不足 60s
-            # start_time 应该是上次保存时间
-            start_time = datetime.fromtimestamp(self.last_flow_save_time)
-            if getattr(settings, 'USE_TZ', False):
-                if timezone.is_naive(start_time):
-                    start_time = timezone.make_aware(start_time)
-                if timezone.is_naive(end_time):
-                    end_time = timezone.make_aware(end_time)
-            
-            print(f"DEBUG: Saving TrafficFlowStat. Cam: {camera}, P: {self.current_flow_stats['person']}, V: {self.current_flow_stats['vehicle']}")
-            
-            TrafficFlowStat.objects.create(
-                camera=camera,
-                start_time=start_time,
-                end_time=end_time,
-                person_count=self.current_flow_stats['person'],
-                vehicle_count=self.current_flow_stats['vehicle'],
-                vehicle_types=self.current_flow_stats['types']
+        """保存视频流量区间，写入失败时保留计数以便重试。"""
+        with self._inference_lock:
+            start_time = datetime.fromtimestamp(
+                self.last_flow_save_time, tz=timezone.get_default_timezone() if settings.USE_TZ else None,
             )
-            
-            cam_name = camera.name if camera else "Uploaded Video"
-            print(f"[{datetime.now()}] Saved flow stats for {cam_name}: Person={self.current_flow_stats['person']}, Vehicle={self.current_flow_stats['vehicle']}")
-
-            # Reset stats
+            try:
+                self._write_flow_stats(self.current_flow_stats, start_time)
+            except Exception as exc:
+                self.last_flow_save_error = str(exc)
+                logger.exception("Could not save traffic flow statistics")
+                return
+            self.last_flow_save_error = None
             self.processed_ids.clear()
             self.track_class_history.clear()
             self.current_flow_stats = {'person': 0, 'vehicle': 0, 'types': {}}
             self.last_flow_save_time = time.time()
-        except Exception as e:
-            try:
-                self.last_flow_save_error = str(e)
-            except Exception:
-                pass
-            logger.exception(f"Error saving flow stats: {e}")
-
-    def _draw_detections(self, img, detections):
-        """
-        Helper to draw cached detections on the current frame.
-        Used when skipping inference to maintain high FPS.
-        """
-        color_map = {
-            'Green': (0, 255, 0),
-            'Red': (0, 0, 255),
-            'Yellow': (0, 255, 255),
-            'Cyan': (255, 255, 0),
-            'Blue': (255, 0, 0),
-            'Unknown': (0, 255, 255)
-        }
-        
-        # Prepare batched text drawing
-        texts_to_draw = []
-        
-        for det in detections:
-            try:
-                x1, y1, x2, y2 = det.get('box', [0, 0, 0, 0])
-                label = det.get('label', '')
-                color_str = det.get('color', 'Green')
-                color = color_map.get(color_str, (0, 255, 0))
-                
-                # Draw Box (OpenCV is fast)
-                cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-                
-                # Collect text for batch drawing
-                texts_to_draw.append({
-                    'pos': (x1, y1),
-                    'text': label,
-                    'color': color
-                })
-                    
-            except Exception:
-                continue
-                
-        # Batch Draw Text using PIL (Convert once, draw all, convert back)
-        if texts_to_draw:
-            try:
-                # 1. BGR -> RGB
-                img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                pil_img = Image.fromarray(img_rgb)
-                draw = ImageDraw.Draw(pil_img)
-                
-                # Font selection
-                font_size = int(20 * 0.75) # default scale
-                font = self._choose_font(font_size)
-                
-                if font:
-                    for item in texts_to_draw:
-                        x, y = item['pos']
-                        txt = item['text']
-                        # BGR to RGB color for PIL
-                        text_color = (item['color'][2], item['color'][1], item['color'][0])
-                        
-                        # Simple background box logic
-                        # (Simplified from _draw_text to save CPU)
-                        try:
-                            left, top, right, bottom = font.getbbox(txt)
-                            text_w = right - left
-                            text_h = bottom - top
-                        except:
-                            text_w, text_h = font.getsize(txt)
-                            
-                        # Draw background
-                        draw.rectangle((x, y - text_h - 5, x + text_w + 4, y + 5), fill=(0,0,0))
-                        # Draw text
-                        draw.text((x + 2, y - text_h - 5), txt, font=font, fill=text_color)
-                        
-                    # 2. RGB -> BGR
-                    img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-                else:
-                    # Fallback to OpenCV loop
-                    for item in texts_to_draw:
-                        cv2.putText(img, item['text'], (item['pos'][0], item['pos'][1] - 5), 
-                                  cv2.FONT_HERSHEY_SIMPLEX, 0.6, item['color'], 2)
-            except Exception as e:
-                # Fallback on error
-                print(f"Batch draw error: {e}")
-                for item in texts_to_draw:
-                    cv2.putText(img, item['text'], (item['pos'][0], item['pos'][1] - 5), 
-                              cv2.FONT_HERSHEY_SIMPLEX, 0.6, item['color'], 2)
-
-        return img
 
     def seek(self, seconds):
         """设置跳转目标，下一次 process_stream 循环时生效"""
@@ -647,30 +489,14 @@ class VideoProcessor:
     def set_overlay(self, enabled):
         self.show_overlay = bool(enabled)
         
-    def set_mode(self, mode):
-        """Set processing mode: 'lpr' or 'flow'"""
-        if mode in ['lpr', 'flow', 'helmet', 'parking']:
-            self.mode = mode
-            print(f"Switched to mode: {mode}")
-            
-            if mode == 'helmet' and not self.helmet_ready:
-                self._init_helmet_detector()
-
     def _init_helmet_detector(self):
-        try:
-            print("Initializing Helmet Detector...")
-            self.helmet_detector = HelmetDetector()
-            if self.helmet_detector.initialized:
-                self.helmet_ready = True
-                print("Helmet Detector initialized successfully")
-            else:
-                self.helmet_init_error = self.helmet_detector.init_error
-                print(f"Helmet Detector init failed: {self.helmet_init_error}")
-        except Exception as e:
-            self.helmet_init_error = str(e)
-            print(f"Helmet Detector init exception: {e}")
+        self.helmet_detector = self.model_loader.get_helmet_detector()
+        self.helmet_ready = self.helmet_detector.initialized
+        self.helmet_init_error = self.helmet_detector.init_error
+        if self.helmet_init_error:
+            logger.error("Could not initialize helmet detection: %s", self.helmet_init_error)
 
-    def update_params(self, brightness=0, contrast=0, saturation=0, sharpness=0, roi=None, target_fps=0, frame_skip=0, mode=None, run_mode=None):
+    def update_params(self, brightness=0, contrast=0, saturation=0, sharpness=0, roi=None, target_fps=0, frame_skip=0, run_mode=None):
         """实时更新图像处理参数"""
         self.brightness = int(brightness)
         self.contrast = int(contrast)
@@ -679,69 +505,52 @@ class VideoProcessor:
         self.roi = roi
         self.target_fps = int(target_fps)
         self.frame_skip = int(frame_skip)
-        if mode:
-            self.set_mode(mode)
-        if run_mode:
-            self.run_mode = run_mode
-            print(f"Switched run mode to: {run_mode}")
+        if run_mode in ('analysis_first', 'play_first'):
+            with self._inference_lock:
+                self.run_mode = run_mode
+
+    def _queue_analysis(self, frame, timestamp, frame_origin, snapshot_frame, generation):
+        if self.analysis_thread is None:
+            with self._inference_lock:
+                if self.analysis_thread is None and not self.stopped:
+                    self.analysis_thread = threading.Thread(target=self._background_analysis_loop, daemon=True)
+                    self.analysis_thread.start()
+        frame_info = (frame.copy(), timestamp, frame_origin, snapshot_frame, generation)
+        try:
+            self.analysis_queue.put_nowait(frame_info)
+        except queue.Full:
+            # 视频优先时保留最新的待分析帧。
+            try:
+                self.analysis_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.analysis_queue.put_nowait(frame_info)
+            except queue.Full:
+                pass
 
     def _background_analysis_loop(self):
-        """后台分析线程循环"""
-        while True:
+        """播放优先时，后台线程只分析队列里的新帧。"""
+        while not self.stopped:
             try:
-                # 阻塞获取，超时防止死锁
-                try:
-                    frame_info = self.analysis_queue.get(timeout=1.0)
-                except queue.Empty:
-                    if self.stopped:
-                        break
-                    continue
-                
-                if self.stopped:
-                    break
-                    
-                frame = frame_info['frame']
-                timestamp = frame_info['timestamp']
-                
-                # 执行完整的分析流程 (但通常我们不需要画图，或者画了也不用)
-                # 为了保持状态一致性，我们复用 detect_and_draw，但需要注意副作用
-                # detect_and_draw 会更新 internal state (tracks, alarms, etc.)
-                # 我们传入一个副本，防止绘图干扰主线程 (虽然主线程可能已经把原图发出去了)
-                # 但我们需要 detections 结果来更新 self.last_detections
-                
-                # 注意：detect_and_draw 内部可能会有耗时操作
-                # 我们暂时临时关闭 overlay 以加速 (只获取检测结果)，除非需要调试图
-                # 但 detect_and_draw 的逻辑是耦合的...
-                
-                # 优化：如果是 play_first 模式，detect_and_draw 内部的画图其实是浪费 CPU
-                # 但为了不重写整个逻辑，我们先照旧调用
-                
-                # 根据模式分发
-                detections = []
-                if self.mode == 'flow':
-                    if getattr(self, 'flow_ready', False) and self.flow_model and self.deepsort:
-                        # detect_flow 返回 (img, detections)
-                        _, detections = self.detect_flow(frame, timestamp)
-                    else:
-                        # 还没准备好，返回空
-                        detections = []
-                elif self.mode == 'helmet':
-                    # detect_helmet 返回 (img, detections)
-                    _, detections = self.detect_helmet(frame)
-                else:
-                    # LPR 模式 (默认)
-                    _, detections = self.detect_and_draw(frame, timestamp)
-                
-                # 更新最新的检测结果供主线程使用
-                self.latest_analysis_result = detections
-                self.last_detections = detections # 同时更新这个，保持兼容性
-                
-                # 调用 _save_detections 保存检测结果，确保流量统计数据被保存
-                self._save_detections(detections)
-                
-            except Exception as e:
-                print(f"Background analysis error: {e}")
-                time.sleep(0.1)
+                frame, timestamp, frame_origin, snapshot_frame, generation = self.analysis_queue.get(timeout=1)
+            except queue.Empty:
+                continue
+            try:
+                close_old_connections()
+                with self._inference_lock:
+                    if self.stopped or generation != self.stream_generation or self.run_mode != 'play_first':
+                        continue
+                    _, detections = self._run_unified(
+                        frame, timestamp, still=False, draw=False,
+                        frame_origin=frame_origin, snapshot_frame=snapshot_frame,
+                    )
+                    self.latest_analysis_result = detections
+                    self.last_detections = self._offset_detections(detections, frame_origin)
+            except Exception:
+                logger.exception("Background frame analysis failed")
+            finally:
+                close_old_connections()
 
     def _draw_simple_overlay(self, img, detections):
         """轻量级绘制 (仅用于 Play First 模式)"""
@@ -752,9 +561,6 @@ class VideoProcessor:
             # 简单的 OpenCV 绘图，不使用 PIL 以追求极致速度
             for det in detections:
                 box = det.get('box')
-                # 兼容 flow 模式的 'bbox' 字段 (如果有)
-                # 但 detect_flow 返回的 detections 格式是 standardized: 'box', 'label', 'color' 等
-                # 我们先检查 'box'
                 if not box:
                     continue
                     
@@ -766,23 +572,20 @@ class VideoProcessor:
                 # 尝试解析颜色字符串
                 det_color = det.get('color')
                 if isinstance(det_color, str):
-                    if det_color.lower() == 'red': color = (0, 0, 255)
-                    elif det_color.lower() == 'yellow': color = (0, 255, 255)
-                    elif det_color.lower() == 'blue': color = (255, 0, 0)
-                    elif det_color.lower() == 'cyan': color = (255, 255, 0)
+                    color = {
+                        'red': (0, 0, 255), 'yellow': (0, 255, 255),
+                        'blue': (255, 0, 0), 'cyan': (255, 255, 0),
+                    }.get(det_color.lower(), color) if det['kind'] != 'plate' else color
                 
                 if det.get('alarm_type') == 'plate':
                     color = (0, 0, 255) # Red
                 elif det.get('alarm_type') == 'static':
                     color = (0, 255, 255) # Yellow
-                elif det.get('alarm_type') == 'helmet_detection':
-                    # Helmet colors are already handled by det['color'] string above or pre-set in detections
-                    pass
                 
                 cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
                 
                 # 简单标签
-                label = det.get('plate') or det.get('label') or ''
+                label = det.get('label') or ''
                 if label:
                     # 仅绘制英文/数字，避开中文乱码问题 (OpenCV putText 不支持中文)
                     # 过滤非 ASCII
@@ -908,19 +711,86 @@ class VideoProcessor:
             print(f"Failed to create device alarm: {e}")
 
     def process_stream(self):
-        # 增加代数，标记新的流开始
-        self.stream_generation += 1
-        my_generation = self.stream_generation
-        print(f"Stream generation {my_generation} started")
+        """订阅该处理器的共享 MJPEG 流。"""
+        with self._stream_condition:
+            if self.stopped:
+                return
+            self._stream_viewers += 1
+            self._start_stream_locked()
+            sequence = self._stream_sequence - 1
 
         try:
-            source = int(self.source)
-        except ValueError:
-            source = self.source
-        print(f"stream start: {source}")
-            
-        cap = self._open_capture(source)
-        
+            while True:
+                with self._stream_condition:
+                    self._stream_condition.wait_for(
+                        lambda: self.stopped or self._stream_thread is None
+                        or (self._stream_chunk is not None and self._stream_sequence != sequence)
+                    )
+                    if self.stopped or self._stream_thread is None:
+                        return
+                    sequence = self._stream_sequence
+                    chunk = self._stream_chunk
+                yield chunk
+        finally:
+            with self._stream_condition:
+                self._stream_viewers -= 1
+                if self._stream_viewers == 0:
+                    self.stream_generation += 1
+                    self._stream_chunk = None
+                    self._stream_condition.notify_all()
+
+    def _start_stream_locked(self):
+        if self._stream_thread is None and not self.stopped:
+            self.stream_generation += 1
+            self._stream_thread = threading.Thread(
+                target=self._serve_stream, args=(self.stream_generation,), daemon=True,
+            )
+            self._stream_thread.start()
+
+    def _serve_stream(self, generation):
+        capture = None
+
+        def open_capture():
+            nonlocal capture
+            if capture is not None:
+                capture.release()
+            capture = self._open_capture(source)
+            return capture
+
+        try:
+            with self._inference_lock:
+                self.latest_analysis_result = None
+                self.last_detections = []
+            try:
+                source = int(self.source)
+            except (TypeError, ValueError):
+                source = self.source
+            cap = open_capture()
+            for chunk in self._stream_frames(source, cap, open_capture, generation):
+                with self._stream_condition:
+                    if self.stopped or generation != self.stream_generation:
+                        break
+                    self._stream_chunk = chunk
+                    self._stream_sequence += 1
+                    self._stream_condition.notify_all()
+        except Exception:
+            logger.exception("Video stream failed")
+        finally:
+            try:
+                if capture is not None:
+                    capture.release()
+                self.save_flow_stats()
+                self._update_camera_status('offline')
+            finally:
+                close_old_connections()
+                with self._stream_condition:
+                    self._stream_thread = None
+                    # 旧流退出期间到达的观看者由下一条流接管。
+                    if self._stream_viewers and generation != self.stream_generation:
+                        self._start_stream_locked()
+                    self._stream_condition.notify_all()
+
+    def _stream_frames(self, source, cap, open_capture, my_generation):
         if cap and cap.isOpened():
             self._update_camera_status('online')
         else:
@@ -952,8 +822,9 @@ class VideoProcessor:
                     print(f"Seek error: {e}")
 
         frame_count = 0
-        playback_base_wall = None
-        playback_base_video = None
+        is_local_file = isinstance(source, str) and os.path.isfile(source)
+        playback_clock = None
+        last_playback_timestamp = None
         read_fail_streak = 0
         max_read_fail_streak = 30
         last_open_attempt_time = 0.0
@@ -985,7 +856,7 @@ class VideoProcessor:
                             cap.release()
                     except Exception:
                         pass
-                    cap = self._open_capture(source)
+                    cap = open_capture()
                     if cap and cap.isOpened():
                         self._update_camera_status('online')
                         open_backoff_seconds = 2.0
@@ -1033,6 +904,7 @@ class VideoProcessor:
                         cap.set(cv2.CAP_PROP_POS_MSEC, self.seek_request * 1000)
                         print(f"Runtime Seek to {self.seek_request}s")
                         self.seek_request = None
+                        playback_clock = None
                         continue # 跳转后重新 read
                     except Exception as e:
                         print(f"Runtime Seek error: {e}")
@@ -1047,13 +919,9 @@ class VideoProcessor:
                             total_frames = 0
                             pos_frames = 0
 
-                        if total_frames and pos_frames >= max(0, total_frames - 1):
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                            playback_base_wall = None
-                            playback_base_video = None
-                            read_fail_streak = 0
-                            time.sleep(0.01)
-                            continue
+                        if is_local_file and total_frames and pos_frames >= max(0, total_frames - 1):
+                            # Never silently replay: that would count the same footage twice.
+                            break
 
                         read_fail_streak += 1
                         if read_fail_streak >= max_read_fail_streak:
@@ -1061,7 +929,7 @@ class VideoProcessor:
                                 cap.release()
                             except Exception:
                                 pass
-                            cap = self._open_capture(source)
+                            cap = open_capture()
                             read_fail_streak = 0
                             if cap and cap.isOpened():
                                 self._update_camera_status('online')
@@ -1076,7 +944,7 @@ class VideoProcessor:
                         # if not ret:
                         #     # 重置失败，尝试重新打开
                         #     if cap: cap.release()
-                        #     cap = self._open_capture(source)
+                        #     cap = open_capture()
                         #     if cap is None or not cap.isOpened():
                         #         break
                         #     ret, frame = cap.read()
@@ -1105,25 +973,21 @@ class VideoProcessor:
                 timestamp = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
                 self.current_video_time = timestamp
 
-                if self.mode == 'helmet' and not self.show_overlay:
-                    if isinstance(source, str):
-                        if playback_base_wall is None:
-                            playback_base_wall = time.time()
-                            playback_base_video = timestamp
-                        else:
-                            desired_wall = playback_base_wall + max(0.0, timestamp - (playback_base_video or 0.0))
-                            now_wall = time.time()
-                            if now_wall < desired_wall:
-                                time.sleep(desired_wall - now_wall)
+                if is_local_file and self.run_mode == 'play_first':
+                    now = time.monotonic()
+                    if playback_clock is None or timestamp < last_playback_timestamp:
+                        playback_clock = now - timestamp
+                    last_playback_timestamp = timestamp
+                    delay = playback_clock + timestamp - now
+                    if delay > 0:
+                        with self._stream_condition:
+                            self._stream_condition.wait_for(
+                                lambda: self.stopped or my_generation != self.stream_generation,
+                                timeout=delay,
+                            )
+                        if self.stopped or my_generation != self.stream_generation:
+                            break
 
-                    self.last_detections = []
-                    ret, buffer = cv2.imencode('.jpg', processed_frame)
-                    if ret:
-                        frame_bytes = buffer.tobytes()
-                        yield (b'--frame\r\n'
-                               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-                    continue
-                
                 # 跳帧逻辑 (快进)
                 # 如果设置了 frame_skip > 0，则跳过部分帧的推理
                 # 但仍然需要更新 processed_frame 以便流继续播放（虽然可能是快进的效果）
@@ -1230,87 +1094,25 @@ class VideoProcessor:
                             if ksize > 1:
                                 processed_frame_for_detect = cv2.GaussianBlur(processed_frame_for_detect, (ksize, ksize), 0)
 
-                # 进行检测 (传入预处理后的图像)
-                # 注意：如果和 ROI 裁剪，检测出来的坐标是相对于裁剪图的，需要还原到原图
-                
-                # Inference Interval Control to prevent lag (Frame Skipping for Inference)
-                # Default: 1 (Every frame)
-                # Helmet Mode: 5 (Every 5th frame) - Further reduced from 3 to improve smoothness
-                inference_interval = 5 if self.mode == 'helmet' else 1
-                
-                # Force inference on first frame or if interval matches
-                should_run_inference = (frame_count % inference_interval == 0)
-                
-                draw_img = processed_frame_for_detect
-                detections = []
-                
-                # --- NEW: Parallel Mode Logic ---
+                frame_origin = (roi_offset_x, roi_offset_y)
                 if self.run_mode == 'play_first':
-                    # 1. Push current frame to background analysis queue (Non-blocking, drop if full)
-                    try:
-                        self.analysis_queue.put_nowait({
-                            'frame': processed_frame_for_detect.copy(),
-                            'timestamp': timestamp
-                        })
-                    except queue.Full:
-                        pass # Drop frame if analysis is slow
-                    
-                    # 2. Get latest results from background thread
-                    detections = self.latest_analysis_result or []
-                    self.last_detections = detections
-                    
-                    # 3. Fast Draw (OpenCV only)
-                    draw_img = self._draw_simple_overlay(processed_frame_for_detect, detections)
-
-                # --- Legacy: Serial Mode Logic ---
-                elif should_run_inference:
-                    if self.mode == 'flow':
-                        if getattr(self, 'flow_ready', False) and self.flow_model and self.deepsort:
-                            draw_img, detections = self.detect_flow(processed_frame_for_detect, timestamp)
-                        else:
-                            draw_img, detections = self._draw_flow_unavailable(processed_frame_for_detect)
-                    elif self.mode == 'helmet':
-                        draw_img, detections = self.detect_helmet(processed_frame_for_detect)
-                    else:
-                        draw_img, detections = self.detect_and_draw(processed_frame_for_detect, timestamp)
-                    
-                    # Update cache
-                    self.last_detections = detections
+                    self._queue_analysis(
+                        processed_frame_for_detect, timestamp, frame_origin, self.current_frame, my_generation,
+                    )
+                    processed_frame = self._draw_simple_overlay(
+                        processed_frame_for_detect.copy(), self.latest_analysis_result or [],
+                    )
+                    if self.show_overlay and self.flow_ready:
+                        self._draw_flow_counts(processed_frame)
                 else:
-                    # Skip inference, draw last detections
-                    # Reuse processed_frame_for_detect as base
-                    draw_img = self._draw_detections(processed_frame_for_detect.copy(), self.last_detections)
-                    detections = self.last_detections
-
-                # 如果有 ROI，需要把绘制好的 ROI 区域贴回原图 (或者直接显示裁剪后的图？)
-                # 通常用户想看到全景+框，或者只看ROI。这里我们把结果贴回原图，或者直接返回处理后的图。
-                # 为了直观，如果设置了 ROI，我们返回裁剪后的图作为最终流画面。
-                # 如果只是亮度调整，直接返回调整后的图。
-                processed_frame = draw_img
-                
-                # 如果做了 ROI 裁剪，坐标需要修正以便 API 返回正确的全图坐标吗？
-                # 现在的 detect_and_draw 返回的 detections 里的 box 是基于传入图像的。
-                # 如果我们直接返回裁剪图，那么 box 是对的。
-                # 如果用户想在前端全图上画框，那需要加 offset。
-                # 鉴于“实时画面取流”的需求，通常看的就是 ROI 区域，所以直接返回处理后的图是合理的。
-                # 但为了逻辑严谨，我们把 detections 里的坐标加上 offset
-                if roi_offset_x > 0 or roi_offset_y > 0:
-                    for det in detections:
-                        det['box'][0] += roi_offset_x
-                        det['box'][1] += roi_offset_y
-                        det['box'][2] += roi_offset_x
-                        det['box'][3] += roi_offset_y
-                        
-                        # 重要：同时修正车辆框坐标，否则会导致抓拍位置错误 (Black Snapshot Issue)
-                        vb = det.get('vehicle_box')
-                        if vb and len(vb) == 4 and vb[0] is not None:
-                             vb[0] += roi_offset_x
-                             vb[1] += roi_offset_y
-                             vb[2] += roi_offset_x
-                             vb[3] += roi_offset_y
-
-                self.last_detections = detections
-                self._save_detections(detections)
+                    with self._inference_lock:
+                        if my_generation != self.stream_generation:
+                            break
+                        processed_frame, detections = self._run_unified(
+                            processed_frame_for_detect, timestamp, still=False, draw=self.show_overlay,
+                            frame_origin=frame_origin, snapshot_frame=self.current_frame,
+                        )
+                        self.last_detections = self._offset_detections(detections, frame_origin)
             except Exception as e:
                 print(f"process_stream error: {e}")
                 # 即使检测出错，如果 frame 存在，也应该继续输出视频流
@@ -1345,92 +1147,30 @@ class VideoProcessor:
             
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-                   
-        if cap is not None:
-            cap.release()
-        
-        self._update_camera_status('offline')
-        
-        # Flush flow stats on stream end
-        if self.mode == 'flow':
-            self.save_flow_stats()
-            
-        print("stream end")
-    
-    def detect_helmet(self, img0):
-        """
-        电动车头盔检测逻辑
-        """
-        detections = []
-        
-        # 检查模型是否就绪
-        if not self.helmet_ready:
-            # 绘制错误信息
-            err_msg = self.helmet_init_error or "Initializing..."
-            cv2.putText(img0, f"Helmet Model: {err_msg}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-            return img0, []
-            
-        try:
-            results = self.helmet_detector.detect(img0) or []
 
-            for res in results:
-                x1, y1, x2, y2 = res.get('box', [0, 0, 0, 0])
-                raw_label = res.get('status', 'unknown')
-                score = float(res.get('score', 0.0))
-                
-                # Standardize Label and Color
-                display_text = raw_label
-                color = (0, 255, 0) # Green default
-                plate_key = raw_label # standardized key for frontend
-                
-                if raw_label == 'no_helmet':
-                    color = (0, 0, 255) # Red
-                    display_text = "未戴头盔"
-                    plate_key = 'no_helmet'
-                elif raw_label == 'wearing_helmet':
-                    color = (0, 255, 0) # Green
-                    display_text = "已戴头盔"
-                    plate_key = 'wearing_helmet'
-                elif raw_label == 'unknown':
-                    color = (0, 255, 255) # Yellow
-                    display_text = "检测中"
-                    plate_key = 'unknown'
-                    
-                # Draw Box
-                cv2.rectangle(img0, (x1, y1), (x2, y2), color, 2)
-                
-                # Draw Text (Using _draw_text for Chinese support if available)
-                label_full = f"{display_text} {score:.2f}"
-                try:
-                    # Attempt to use PIL for Chinese
-                    img0 = self._draw_text(img0, (x1, y1), [label_full], [f"{raw_label} {score:.2f}"], color)
-                except Exception:
-                    # Fallback to OpenCV
-                    cv2.putText(img0, label_full, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-                
-                # Construct Detection Object
-                # Map color to string for frontend CSS if needed (though frontend uses plate_key mostly)
-                color_str = 'Green'
-                if plate_key == 'no_helmet': color_str = 'Red'
-                elif plate_key == 'unknown': color_str = 'Yellow'
-                
-                detections.append({
-                    'box': [x1, y1, x2, y2],
-                    'label': label_full,
-                    'plate': plate_key, # Use standardized key
-                    'color': color_str,
-                    'score': score,
-                    # Always set as helmet_detection so frontend knows it's not a car plate
-                    'alarm_type': 'helmet_detection', 
-                    'crop': None
-                })
-                
-        except Exception as e:
-            print(f"Helmet detection error: {e}")
-            import traceback
-            traceback.print_exc()
-            
-        return img0, detections
+    def _detect_helmets(self, frame, canvas, objects, timestamp):
+        detections = []
+        colors = {
+            'no_helmet': ('Red', (0, 0, 255), '未戴头盔'),
+            'wearing_helmet': ('Green', (0, 255, 0), '已戴头盔'),
+            'unknown': ('Yellow', (0, 255, 255), '检测中'),
+        }
+        for result in self.helmet_detector.detect(frame, objects):
+            box = result['box']
+            label = result['status']
+            confidence = result.get('score')
+            color_name, color, display = colors[label]
+            detections.append({
+                'kind': 'helmet', 'label': label, 'confidence': confidence,
+                'box': box, 'plate': label, 'color': color_name,
+                'score': confidence, 'timestamp': timestamp,
+                'alarm_type': 'helmet_violation' if label == 'no_helmet' else 'normal', 'crop': None,
+            })
+            if canvas is not None:
+                x1, y1, x2, y2 = box
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+                canvas = self._draw_text(canvas, (x1, y1), [display], [label], color)
+        return canvas, detections
 
     def _open_capture(self, source):
         def _windows_short_path(path_str):
@@ -1550,143 +1290,68 @@ class VideoProcessor:
         self.cap_backend = None
         return None
 
-    def _save_detections(self, detections):
-        # 如果是 LPR 模式且没有 camera_id，不保存
-        if not self.camera_id and self.mode != 'flow':
-            return
+    @staticmethod
+    def _offset_detections(detections, origin):
+        x, y = origin
+        if not (x or y):
+            return detections
+        shifted = []
+        for det in detections:
+            result = det.copy()
+            for field in ('box', 'vehicle_box'):
+                box = det.get(field)
+                if box and box[0] is not None:
+                    result[field] = [box[0] + x, box[1] + y, box[2] + x, box[3] + y]
+            shifted.append(result)
+        return shifted
 
+    def _save_detections(self, detections, frame, *, still):
+        self._save_plate_detections([det for det in detections if det['kind'] == 'plate'], frame)
+        self._save_helmet_violations(detections, frame, still=still)
+        if not still and time.time() - self.last_flow_save_time >= (60 if self.camera_id else 5):
+            self.save_flow_stats()
+
+    def _save_helmet_violations(self, detections, frame, *, still):
         current_time = time.time()
-        
-        # Flow stats saving logic
-        # For Camera: Every 60 seconds
-        # For Task (Upload): Every 5 seconds (to provide near real-time feedback)
-        save_interval = 60 if self.camera_id else 5
-        
-        if self.mode == 'flow':
-            if current_time - self.last_flow_save_time >= save_interval:
-                self.save_flow_stats()
-            return # Don't process LPR logic in flow mode
-            
-        if self.mode == 'helmet':
-            # Helmet mode saving logic
-            for det in detections:
-                label = det['plate'] # 'no_helmet' or 'helmet'
-                confidence = det.get('score', 0.0)
-                box = det.get('box', [])
-                
-                # 只保存 'no_helmet' 违规记录
-                if label == 'no_helmet':
-                    # 防抖逻辑: 5秒内不重复保存同一位置的违规
-                    # 清理过期记录 (保留最近5秒)
-                    current_time = time.time()
-                    self.recent_helmet_violations = [
-                        v for v in self.recent_helmet_violations 
-                        if current_time - v['timestamp'] < 5.0
-                    ]
-                    
-                    is_duplicate = False
-                    for v in self.recent_helmet_violations:
-                        # 计算 IoU
-                        iou = calculate_iou(box, v['box'])
-                        if iou > 0.5: # 如果位置重叠超过 50%，视为同一事件
-                            is_duplicate = True
-                            break
-                    
-                    if is_duplicate:
-                        continue
+        self.recent_helmet_violations = [
+            entry for entry in self.recent_helmet_violations
+            if current_time - entry['timestamp'] < 5.0
+        ]
+        for det in detections:
+            if det['kind'] != 'helmet' or det['label'] != 'no_helmet':
+                continue
+            box = det['box']
+            if not still and any(calculate_iou(box, entry['box']) > 0.5 for entry in self.recent_helmet_violations):
+                continue
+            confidence = det['confidence']
+            snapshot_path = self._save_snapshot(
+                frame, 'no_helmet', color='Red', location=self.camera_id or 'Upload',
+                alarm_type='helmet_violation', crop_box=box,
+            )
+            try:
+                HelmetViolation.objects.create(
+                    camera_id=self.camera_id, confidence=confidence, snapshot_path=snapshot_path,
+                )
+            except Exception:
+                logger.exception("Could not save helmet violation")
+                continue
+            if not still:
+                self.recent_helmet_violations.append({'box': box, 'timestamp': current_time})
 
-                    # 保存快照
-                    snapshot_path = self._save_snapshot(
-                        self.current_frame, 
-                        f"no_helmet_{confidence:.2f}",
-                        color='Red',
-                        location=self.camera_id or "Upload",
-                        alarm_type='helmet_violation',
-                        crop_box=box # Pass the bounding box [x1, y1, x2, y2]
-                    )
-                    
-                    try:
-                        from recognition.models import HelmetViolation
-                        camera = None
-                        if self.camera_id:
-                            camera = MonitorCamera.objects.get(id=self.camera_id)
-                            
-                        HelmetViolation.objects.create(
-                            camera=camera,
-                            confidence=confidence,
-                            snapshot_path=snapshot_path
-                        )
-                        print(f"Saved Helmet Violation: {confidence:.2f}")
-                        
-                        # 记录这次保存
-                        self.recent_helmet_violations.append({
-                            'box': box,
-                            'timestamp': current_time
-                        })
-                        
-                    except Exception as e:
-                        print(f"Failed to save helmet violation: {e}")
-            return # Don't process LPR logic
-
-        if not self.camera_id:
-            return
-
+    def _save_plate_detections(self, detections, frame):
+        current_time = time.time()
         for det in detections:
             plate_no = det.get('plate')
             if not plate_no:
                 continue
             plate_key = plate_no.replace(" ", "").upper()
             car_color = det['color']
-            confidence = det.get('score', 0.0)
+            confidence = det['confidence']
             alarm_type = det.get('alarm_type')
             is_new_alarm = det.get('is_new_alarm', False)
-            box = det.get('box', []) # [x1, y1, x2, y2]
+            box = det['box']
             vehicle_box = det.get('vehicle_box')
-            has_vehicle_box = bool(vehicle_box and len(vehicle_box) == 4 and vehicle_box[0] is not None)
-
-            if (not has_vehicle_box) and (not is_new_alarm):
-                continue
-            if (not box or len(box) < 4 or box[0] is None) and (not has_vehicle_box):
-                continue
-
-            # 额外质量门槛（保存时兜底校验）
-            try:
-                if has_vehicle_box:
-                    h_frame, w_frame = self.current_frame.shape[:2]
-                    x1p, y1p, x2p, y2p = map(int, box[:4])
-                    x1v, y1v, x2v, y2v = map(int, vehicle_box[:4])
-                    pw = max(1, x2p - x1p); ph = max(1, y2p - y1p)
-                    vw = max(1, x2v - x1v); vh = max(1, y2v - y1v)
-                    frame_area = max(1, w_frame * h_frame)
-                    vehicle_area = vw * vh
-                    plate_area = pw * ph
-                    ar = vw / float(vh)
-                    # 基础尺寸/比例要求
-                    if (vehicle_area / frame_area) < 0.02:
-                        if not is_new_alarm:
-                            continue
-                    if (plate_area / vehicle_area) > 0.25:
-                        if not is_new_alarm:
-                            continue
-                    if vw < pw * 2.2 or vh < ph * 1.4:
-                        if not is_new_alarm:
-                            continue
-                    if ar < 0.5 or ar > 3.5:
-                        if not is_new_alarm:
-                            continue
-                    lm = max(int(0.08 * vw), 8)
-                    tm = max(int(0.08 * vh), 8)
-                    if (x1p - x1v) < lm or (x2v - x2p) < lm or (y1p - y1v) < tm or (y2v - y2p) < tm:
-                        if not is_new_alarm:
-                            continue
-                    edge_x = max(int(0.02 * w_frame), 4)
-                    edge_y = max(int(0.02 * h_frame), 4)
-                    if x1v <= edge_x or y1v <= edge_y or (w_frame - x2v) <= edge_x or (h_frame - y2v) <= edge_y:
-                        if not is_new_alarm:
-                            continue
-            except Exception:
-                # 如果取不到帧信息则不做额外门槛
-                pass
+            has_vehicle_box = self._is_snapshot_vehicle_box(vehicle_box, box, frame.shape)
 
             # 同车牌位置去重（与上次保存的蓝框 IoU≥0.85 即认为重复，不看时间）
             try:
@@ -1702,17 +1367,6 @@ class VideoProcessor:
             time_since_last = current_time - last_rec_time
             should_save = (time_since_last > self.save_min_interval_per_plate) 
             
-            # --- 独立的车位计数会话逻辑 (Disabled: Moved to Object-Based Tracking) ---
-            # 原有的基于车牌的计数逻辑已弃用，转而使用 DeepSort 目标追踪逻辑。
-            # 请参阅 detect_and_draw 中的 update_parking_tracking 方法。
-            # -----------------------------------------------
-
-            # --- Block A: Parking Counting Logic (Decoupled) ---
-            # 独立于 RecognitionEvent 的记录逻辑，确保即使 should_save=False 也能正确触发
-            # [DEPRECATED] 逻辑已迁移至 update_parking_tracking
-            pass
-            # -----------------------------------------------
-            
             if alarm_type and is_new_alarm:
                  should_save = True
             
@@ -1724,46 +1378,11 @@ class VideoProcessor:
             # --- Block B: General Recognition Logging ---
             if should_save:
                 try:
-                    camera = MonitorCamera.objects.get(id=self.camera_id)
-                    
                     snapshot_path = ""
                     if is_new_alarm or time_since_last > 60.0 or last_rec_time == 0:
-                        # 确定裁剪框：
-                        # 优先使用车辆框 [vx1, vy1, vx2, vy2] 如果能获取到的话？
-                        # 目前 detections 里只有 'box' [x1, y1, x2, y2] 是车牌框。
-                        # 等等，detect_and_draw 里计算了车辆框 vx1...vy2，但是没有传出来放到 detection 里。
-                        # detection['box'] 是车牌框。
-                        # 我们希望裁剪的是车辆，不仅仅是车牌。
-                        # 让我们看看 detect_and_draw 的返回值。
-                        # 哎呀，detect_and_draw 返回的 detections 里的 box 是车牌框。
-                        # 如果只传这个 box，_save_snapshot 会只裁剪车牌（加10% padding）。
-                        # 用户说“只抓拍那辆车”，应该是想要车身。
-                        
-                        # 我们需要修改 detect_and_draw 让它把车辆框也传出来，或者在这里重新估算车辆框。
-                        # 在 _save_snapshot 里重新估算比较安全（利用车牌框扩展）。
-                        
-                        # 让我们修改一下 _save_snapshot 的 crop_box 逻辑，或者传入一个 flag 告诉它这是车牌，需要扩展成车身。
-                        # 或者，更简单的：直接传入车牌框，让 _save_snapshot 的 padding 变得巨大？不行。
-                        
-                        # 最好的办法：这里我们只能拿到 detections，里面的 box 是车牌框。
-                        # 我们可以传入 crop_box=box，然后在 _save_snapshot 里判断：
-                        # 如果是 'normal' 或 'plate' 类型的告警，我们对 box 进行大幅度扩展以包含车身。
-                        
-                        # 让我们传入 box，并在 _save_snapshot 里做文章。
-                        # 或者，更直接的：我们在 detect_and_draw 里把 vehicle_box 也存进去。
-                        pass
-
-                        # 优先使用 vehicle_box 作为抓拍框；没有则回退到车牌框（并不开启扩展）
-                        vehicle_box = det.get('vehicle_box')
-                        use_box = vehicle_box if has_vehicle_box else box
                         snapshot_path = self._save_snapshot(
-                            self.current_frame, 
-                            plate_no, 
-                            color=car_color, 
-                            location=camera.name, 
-                            alarm_type=alarm_type,
-                            crop_box=use_box,
-                            expand_to_car=False
+                            frame, plate_no, color=car_color, location=self.camera_id or 'Upload',
+                            alarm_type=alarm_type, crop_box=vehicle_box if has_vehicle_box else box,
                         )
 
                     car_color_conf = det.get('color_conf', 0) / 100.0
@@ -1773,7 +1392,7 @@ class VideoProcessor:
                     coords_str = ",".join(map(str, save_coords)) if len(save_coords) == 4 else ""
                     
                     rec_event = RecognitionEvent.objects.create(
-                        camera=camera,
+                        camera_id=self.camera_id,
                         plate_number=plate_no,
                         car_color=car_color,
                         car_color_confidence=car_color_conf,
@@ -1812,6 +1431,26 @@ class VideoProcessor:
                 self.last_seen_plates.clear()
                 # 顺便刷新一下告警规则
                 self._load_alarm_rules()
+
+    @staticmethod
+    def _is_snapshot_vehicle_box(vehicle_box, plate_box, shape):
+        if not vehicle_box or vehicle_box[0] is None:
+            return False
+        h, w = shape[:2]
+        x1, y1, x2, y2 = vehicle_box
+        px1, py1, px2, py2 = plate_box
+        vw, vh = x2 - x1, y2 - y1
+        pw, ph = px2 - px1, py2 - py1
+        return (
+            vw * vh >= w * h * 0.02
+            and pw * ph <= vw * vh * 0.25
+            and vw >= pw * 2.2 and vh >= ph * 1.4
+            and 0.5 * vh <= vw <= 3.5 * vh
+            and min(px1 - x1, x2 - px2) >= max(int(0.08 * vw), 8)
+            and min(py1 - y1, y2 - py2) >= max(int(0.08 * vh), 8)
+            and min(x1, w - x2) > max(int(0.02 * w), 4)
+            and min(y1, h - y2) > max(int(0.02 * h), 4)
+        )
 
     def _acquire_bucket_token(self):
         now = time.time()
@@ -2036,275 +1675,128 @@ class VideoProcessor:
         val = (x - x1) * (y2 - y1) - (y - y1) * (x2 - x1)
         return val > 0
 
-    def _draw_flow_unavailable(self, orgimg):
-        img0 = orgimg.copy()
-        h, w = img0.shape[:2]
-        if not self.count_lines:
-            line1 = [0, int(h * 0.5), w, int(h * 0.5), (0, 0, 255), 2]
-            line2 = [0, int(h * 0.8), w, int(h * 0.8), (255, 0, 0), 2]
-            self.count_lines = [line1, line2]
-            self.line_counts = [{'up': 0, 'down': 0} for _ in range(len(self.count_lines))]
+    @staticmethod
+    def _increment_flow_stats(stats, class_id):
+        if class_id == 0:
+            stats['person'] += 1
+        else:
+            stats['vehicle'] += 1
+            name = FLOW_VEHICLE_TYPES[class_id]
+            stats['types'][name] = stats['types'].get(name, 0) + 1
 
-        for i, line in enumerate(self.count_lines):
-            cv2.line(img0, (line[0], line[1]), (line[2], line[3]), line[4], line[5])
-            y = max(20, line[1] - 10)
-            count_text = f"L{i+1} Up:{self.line_counts[i]['up']} Down:{self.line_counts[i]['down']}"
-            cv2.putText(img0, count_text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, line[4], 2)
+    def _flow_objects(self, objects, shape):
+        h, w = shape[:2]
+        for obj in objects:
+            class_id = obj['class_id']
+            if class_id in FLOW_VEHICLE_TYPES:
+                yield obj
+            elif class_id == 0:
+                x1, y1, x2, y2 = obj['box']
+                width, height = x2 - x1, y2 - y1
+                if (
+                    obj['confidence'] >= self.person_conf_thres
+                    and height >= h * self.person_min_h_ratio
+                    and width * height >= h * w * self.person_min_area_ratio
+                    and height >= width * self.person_min_aspect_ratio
+                ):
+                    yield obj
 
-        err = (self.flow_init_error or "").strip()
-        err_line = err.splitlines()[-1] if err else "Flow 初始化未就绪"
-        if len(err_line) > 140:
-            err_line = err_line[:140] + "..."
-        cv2.putText(img0, "FLOW 不可用", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
-        cv2.putText(img0, err_line, (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-        return img0, []
+    def _draw_flow_counts(self, canvas):
+        for index, (line, counts) in enumerate(zip(self.count_lines, self.line_counts), 1):
+            x1, y1, x2, y2, color, thickness = line
+            cv2.line(canvas, (x1, y1), (x2, y2), color, thickness)
+            label = f"L{index} Up:{counts['up']} Down:{counts['down']}"
+            cv2.putText(canvas, label, (10, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        cv2.putText(
+            canvas, f"Total: {len(self.processed_ids)}", (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2,
+        )
 
-    def detect_flow(self, orgimg, timestamp=0.0):
-        """
-        Flow Statistics Mode: Person & Vehicle Counting using YOLOv5 + DeepSort + Line Crossing
-        """
-        img0 = orgimg.copy()
-        h, w, _ = orgimg.shape
-        img_size = 640
-        
-        # Initialize Counting Lines (Demo: 2 Lines)
-        # Ensure synchronization between lines and counts
-        if not self.count_lines or len(self.line_counts) != len(self.count_lines):
-            # Line 1: Red Horizontal at 50%
-            line1 = [0, int(h * 0.5), w, int(h * 0.5), (0, 0, 255), 2]
-            # Line 2: Blue Horizontal at 80%
-            line2 = [0, int(h * 0.8), w, int(h * 0.8), (255, 0, 0), 2]
-            
-            self.count_lines = [line1, line2]
-            
-            # Initialize counters for each line
-            self.line_counts = [{'up': 0, 'down': 0} for _ in range(len(self.count_lines))]
-            print(f"Initialized {len(self.count_lines)} counting lines")
-            
-        # Draw Lines and Counts
-        for i, line in enumerate(self.count_lines):
-             cv2.line(img0, (line[0], line[1]), (line[2], line[3]), line[4], line[5])
-             # Draw counts for this line
-             count_text = f"L{i+1} Up:{self.line_counts[i]['up']} Down:{self.line_counts[i]['down']}"
-             cv2.putText(img0, count_text, (10, line[1] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, line[4], 2)
-        
-        # Debug: Show Mode
-        cv2.putText(img0, "MODE: FLOW", (w - 200, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
+    def _record_flow_track(self, track_id, class_id, box):
+        history = self.track_class_history.setdefault(track_id, [])
+        history.append(class_id)
+        del history[:-30]
+        stable_class = max(set(history), key=history.count)
+        stable_ratio = history.count(stable_class) / len(history)
+        minimum_frames, minimum_ratio = (self.person_count_min_frames, 0.7) if stable_class == 0 else (6, 0.6)
 
-        
-        # Preprocessing
-        img = letterbox(img0, new_shape=img_size)[0]
-        img = img[:, :, ::-1].transpose(2, 0, 1)
-        img = np.ascontiguousarray(img)
-        img = torch.from_numpy(img).to(self.device).float()
-        img /= 255.0
-        if img.ndimension() == 3:
-            img = img.unsqueeze(0)
-            
-        # Inference
-        try:
-            pred = self.flow_model(img)[0]
-            # Debug: Check prediction shape
-            print(f"DEBUG: Pred shape: {pred.shape}")
-            
-            # Filter for person(0), car(2), bus(5), truck(7)
-            # Use multi_label=False to avoid IndexError (index 85 out of bounds) and ensure single class per box
-            pred = non_max_suppression(pred, self.conf_thres, self.iou_thres, classes=[0, 2, 5, 7], multi_label=False)
-        except Exception as e:
-            print(f"Error during flow inference/NMS: {e}")
-            import traceback
-            traceback.print_exc()
-            # Return original image with error
-            
-            # Draw explicit traceback on screen
-            tb_lines = traceback.format_exc().splitlines()
-            y_err = 200
-            cv2.putText(img0, f"Error: {str(e)}", (10, y_err), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-            y_err += 30
-            for line in tb_lines[-5:]: # Show last 5 lines for better context
-                if len(line) > 90: line = line[:90] + "..."
-                cv2.putText(img0, line, (10, y_err), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-                y_err += 20
-                
-            return img0, []
-        
+        if track_id not in self.processed_ids and len(history) >= minimum_frames and stable_ratio >= minimum_ratio:
+            self.processed_ids.add(track_id)
+            self._increment_flow_stats(self.current_flow_stats, stable_class)
+            self._increment_flow_stats(self.session_flow_stats, stable_class)
+
+        x1, y1, x2, y2 = box
+        center = ((x1 + x2) // 2, (y1 + y2) // 2)
+        sides = self.track_side_status.setdefault(track_id, {})
+        for index, line in enumerate(self.count_lines):
+            side = self._big_side(line, center)
+            if index in sides and sides[index] != side:
+                self.line_counts[index]['up' if side else 'down'] += 1
+            sides[index] = side
+        return stable_class
+
+    def _track_flow_objects(self, frame, objects):
+        h, w = frame.shape[:2]
+        if not self.count_lines or self.count_lines[0][2] != w or self.count_lines[0][1] != h // 2:
+            self.count_lines = [
+                [0, h // 2, w, h // 2, (0, 0, 255), 2],
+                [0, int(h * 0.8), w, int(h * 0.8), (255, 0, 0), 2],
+            ]
+            self.line_counts = [{'up': 0, 'down': 0} for _ in self.count_lines]
+            self.track_side_status.clear()
+
+        boxes = []
+        for obj in objects:
+            x1, y1, x2, y2 = obj['box']
+            boxes.append([(x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1])
+        tracks = self.deepsort.update(
+            torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4),
+            torch.tensor([obj['confidence'] for obj in objects], dtype=torch.float32),
+            frame,
+        )
+        matched = {}
+        remaining = set(range(len(objects)))
+        for x1, y1, x2, y2, track_id in tracks:
+            box = [int(x1), int(y1), int(x2), int(y2)]
+            index = max(remaining, key=lambda i: calculate_iou(box, objects[i]['box']), default=None)
+            if index is None or calculate_iou(box, objects[index]['box']) <= 0.5:
+                continue
+            remaining.remove(index)
+            track_id = int(track_id)
+            stable_class = self._record_flow_track(track_id, objects[index]['class_id'], box)
+            matched[index] = (box, track_id, stable_class)
+        return matched
+
+    def _detect_flow(self, frame, canvas, objects, timestamp, still):
+        flow_objects = list(self._flow_objects(objects, frame.shape))
+        tracked = {}
+        if not still and self.flow_ready:
+            tracked = self._track_flow_objects(frame, flow_objects)
+            if canvas is not None:
+                self._draw_flow_counts(canvas)
+
         detections = []
-        
-        for i, det in enumerate(pred):
-            if len(det):
-                det[:, :4] = scale_coords(img.shape[2:], det[:, :4], img0.shape).round()
-                
-                # Format for DeepSort: [x1, y1, x2, y2, conf, class_id]
-                bbox_xywh = []
-                confs = []
-                raw_detections = []
-                
-                for *xyxy, conf, cls in det:
-                    x1, y1, x2, y2 = int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3])
-                    w_box = x2 - x1
-                    h_box = y2 - y1
-                    class_id = int(cls)
-                    conf_val = float(conf)
-                    if class_id == 0:
-                        ih, iw = img0.shape[:2]
-                        if conf_val < self.person_conf_thres:
-                            continue
-                        if ih > 0 and iw > 0:
-                            if h_box < ih * self.person_min_h_ratio:
-                                continue
-                            if (w_box * h_box) < (ih * iw) * self.person_min_area_ratio:
-                                continue
-                        if w_box <= 0 or h_box <= 0:
-                            continue
-                        if (h_box / max(w_box, 1)) < self.person_min_aspect_ratio:
-                            continue
-                    x_c = x1 + w_box / 2
-                    y_c = y1 + h_box / 2
-                    
-                    bbox_xywh.append([x_c, y_c, w_box, h_box])
-                    confs.append(conf_val)
-                    
-                    raw_detections.append({
-                        'bbox': [x1, y1, x2, y2],
-                        'class_id': class_id,
-                        'conf': conf_val
-                    })
-                
-                # Update Tracker
-                if len(bbox_xywh) > 0:
-                    outputs = self.deepsort.update(
-                        torch.Tensor(bbox_xywh), 
-                        torch.Tensor(confs), 
-                        img0
-                    )
-                    
-                    # Process Tracks
-                    if len(outputs) > 0:
-                        for j, output in enumerate(outputs):
-                            x1, y1, x2, y2 = int(output[0]), int(output[1]), int(output[2]), int(output[3])
-                            track_id = int(output[4])
-                            
-                            class_id = 0 # Default
-                            if len(output) > 5:
-                                class_id = int(output[5])
-                            else:
-                                # Recover class ID
-                                best_iou = 0
-                                best_match = None
-                                track_box = [x1, y1, x2, y2]
-                                for raw in raw_detections:
-                                    iou = calculate_iou(track_box, raw['bbox'])
-                                    if iou > 0.5 and iou > best_iou:
-                                        best_iou = iou
-                                        best_match = raw
-                                if best_match:
-                                    class_id = best_match['class_id']
-                            
-                            # Center point
-                            center_x = int((x1 + x2) / 2)
-                            center_y = int((y1 + y2) / 2)
-                            center_point = (center_x, center_y)
-                            
-                            # --- Class Stability Voting ---
-                            # Update history
-                            if track_id not in self.track_class_history:
-                                self.track_class_history[track_id] = []
-                            self.track_class_history[track_id].append(class_id)
-                            
-                            # Keep last 30 frames
-                            if len(self.track_class_history[track_id]) > 30:
-                                self.track_class_history[track_id].pop(0)
-                            
-                            # Majority Vote
-                            hist = self.track_class_history[track_id]
-                            stable_class_id = max(set(hist), key=hist.count)
-                            stable_ratio = hist.count(stable_class_id) / max(len(hist), 1)
-                            
-                            cv2.circle(img0, center_point, 5, (0, 0, 255), -1)
-                            
-                            # --- Multi-Line Crossing Logic ---
-                            # Ensure track has a status dict: { line_idx: status }
-                            if track_id not in self.track_side_status:
-                                self.track_side_status[track_id] = {}
-                            
-                            # Iterate over all lines
-                            for line_idx, line in enumerate(self.count_lines):
-                                is_big = self._big_side(line, center_point)
-                                current_status = 'big' if is_big else 'small'
-                                
-                                # Get previous status for this specific line
-                                last_status = self.track_side_status[track_id].get(line_idx)
-                                
-                                if last_status and last_status != current_status:
-                                    # Crossing Detected on Line #{line_idx}
-                                    if last_status == 'small' and current_status == 'big':
-                                        self.line_counts[line_idx]['up'] += 1
-                                    elif last_status == 'big' and current_status == 'small':
-                                        self.line_counts[line_idx]['down'] += 1
-                                    
-                                    # Update global counters (only once per vehicle per frame? No, count every crossing)
-                                    # To avoid double counting global stats if lines are close, we might want to be careful.
-                                    # But for now, we just increment total stats on ANY crossing or just track unique IDs.
-                                    # Let's keep unique ID counting for "Person/Vehicle" totals.
-                                    
-                                    # Flash the line
-                                    cv2.line(img0, (line[0], line[1]), (line[2], line[3]), (0, 255, 0), 4)
-                                
-                                # Update status for this line
-                                self.track_side_status[track_id][line_idx] = current_status
+        for index, obj in enumerate(flow_objects):
+            box, track_id, class_id = tracked.get(index, (obj['box'], None, obj['class_id']))
+            class_name = self._get_class_name(class_id)
+            label = f"ID:{track_id} {class_name}" if track_id is not None else class_name
+            confidence = obj['confidence'] if class_id == obj['class_id'] else None
+            color = (0, 255, 255) if class_id == 0 else (255, 255, 0)
+            detections.append({
+                'kind': 'flow', 'label': label, 'confidence': confidence,
+                'box': box, 'plate': class_name, 'score': confidence,
+                'track_id': track_id, 'class_id': class_id, 'timestamp': timestamp,
+                'color': 'Yellow' if class_id == 0 else 'Cyan',
+            })
+            if canvas is not None:
+                x1, y1, x2, y2 = box
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(canvas, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        return detections
 
-                            # Counting Unique IDs for global stats
-                            # Only count if tracked for > 5 frames to avoid transient false positives
-                            should_count = False
-                            if stable_class_id == 0:
-                                should_count = len(hist) >= self.person_count_min_frames and stable_ratio >= 0.7
-                            else:
-                                should_count = len(hist) > 5 and stable_ratio >= 0.6
-
-                            if track_id not in self.processed_ids and should_count:
-                                self.processed_ids.add(track_id)
-                                # Use stable_class_id for counting
-                                if stable_class_id == 0:
-                                    self.current_flow_stats['person'] += 1
-                                    self.session_flow_stats['person'] += 1
-                                elif stable_class_id in [2, 5, 7]:
-                                    self.current_flow_stats['vehicle'] += 1
-                                    self.session_flow_stats['vehicle'] += 1
-                                    type_map = {2: 'car', 5: 'bus', 7: 'truck'}
-                                    type_name = type_map.get(stable_class_id, 'unknown')
-                                    self.current_flow_stats['types'][type_name] = self.current_flow_stats['types'].get(type_name, 0) + 1
-                                    self.session_flow_stats['types'][type_name] = self.session_flow_stats['types'].get(type_name, 0) + 1
-                            
-                            # Visualization
-                            # Use stable_class_id for visualization to prevent flickering
-                            label = f"ID:{track_id} {self._get_class_name(stable_class_id)}"
-                            color = (0, 255, 255) if stable_class_id == 0 else (255, 255, 0)
-                            
-                            cv2.rectangle(img0, (x1, y1), (x2, y2), color, 2)
-                            cv2.putText(img0, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-                            
-                            detections.append({
-                                'box': [x1, y1, x2, y2],
-                                'label': label,
-                                'plate': self._get_class_name(stable_class_id),
-                                'color': 'Tracking',
-                                'track_id': track_id,
-                                'class_id': stable_class_id,
-                                'score': 0.95
-                            })
-                            
-                # Keep detections for API
-                self.last_detections = detections
-        
-        # Draw Global Stats
-        stats_text = f"Total: {len(self.processed_ids)}"
-        cv2.putText(img0, stats_text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
-        
-        return img0, detections
-
-    def _get_class_name(self, class_id):
-        names = {0: 'Person', 2: 'Car', 5: 'Bus', 7: 'Truck'}
-        return names.get(class_id, str(class_id))
+    @staticmethod
+    def _get_class_name(class_id):
+        return 'Person' if class_id == 0 else FLOW_VEHICLE_TYPES[class_id].capitalize()
 
     def _save_snapshot(self, frame, plate_no, color="Unknown", location="Unknown", alarm_type="normal", crop_box=None, expand_to_car=False):
         """保存抓拍图片"""
@@ -2365,8 +1857,8 @@ class VideoProcessor:
             
             timestamp_str = timezone.now().strftime('%Y%m%d%H%M%S')
             
-            # 最终格式: 20260101180000_京A12345_白色_停车场入口_静止超时.jpg
-            filename = f"{timestamp_str}_{clean_plate}_{clean_color}_{clean_loc}_{clean_alarm}.jpg"
+            # 加入短标识，避免同一秒内的不同记录覆盖抓拍。
+            filename = f"{timestamp_str}_{clean_plate}_{clean_color}_{clean_loc}_{clean_alarm}_{uuid.uuid4().hex[:8]}.jpg"
             file_path = os.path.join(save_dir, filename)
             
             # 保存图片 (OpenCV BGR format)
@@ -2385,40 +1877,75 @@ class VideoProcessor:
             print(f"Snapshot save failed: {e}")
             return ""
 
-    def detect_and_draw(self, orgimg, timestamp=0.0):
-        img0 = orgimg.copy()
-        h, w, _ = orgimg.shape
-        img_size = 640
-        
-        # 是否在 LPR 中启用车辆检测以获取整车框（可通过 settings 开关）
-        lpr_use_vehicle_detect = getattr(settings, 'LPR_USE_VEHICLE_DETECT', True)
-        vehicle_candidates = []
-        if lpr_use_vehicle_detect and self.flow_model is not None:
+    def detect_unified(self, frame, timestamp=0.0, still=False):
+        """统一分析一帧，返回绘制后的图像和结构化检测结果。"""
+        return self._run_unified(frame, timestamp, still=still, draw=self.show_overlay)
+
+    @torch.no_grad()
+    def _run_unified(self, frame, timestamp, *, still, draw, frame_origin=(0, 0), snapshot_frame=None):
+        if frame is None or not frame.size:
+            return frame, []
+        with self._inference_lock:
+            if self.stopped:
+                return frame, []
+            if self.helmet_detector is None and self.helmet_init_error is None:
+                try:
+                    self._init_helmet_detector()
+                except Exception as exc:
+                    self.helmet_init_error = str(exc)
+                    logger.exception("Could not initialize helmet detection")
+            canvas = frame.copy() if draw else None
+            detections = []
+            objects = []
+
+            if self.flow_model is not None:
+                try:
+                    # 通用目标只推理一次，同时服务骑行关联、车辆框和流量统计。
+                    with self.model_loader.inference_lock:
+                        objects = detect_coco_objects(
+                            self.flow_model, self.device, frame,
+                            self.helmet_detector.img_size if self.helmet_ready else 640,
+                            self.conf_thres, self.iou_thres, [0, 1, 2, 3, 5, 7],
+                        )
+                except Exception:
+                    logger.exception("Shared object detection failed")
+
             try:
-                vimg = letterbox(img0, new_shape=img_size)[0]
-                vimg = vimg[:, :, ::-1].transpose(2, 0, 1)  # BGR->RGB
-                vimg = np.ascontiguousarray(vimg)
-                vimg_t = torch.from_numpy(vimg).to(self.device).float() / 255.0
-                if vimg_t.ndimension() == 3:
-                    vimg_t = vimg_t.unsqueeze(0)
-                vpred = self.flow_model(vimg_t)[0]
-                # 置信度阈值稍高，减少误检
-                vpred = non_max_suppression(vpred, conf_thres=0.35, iou_thres=0.45, classes=[2, 5, 7])  # car(2), bus(5), truck(7)
-                for det in vpred:
-                    if len(det):
-                        det[:, :4] = scale_coords(vimg_t.shape[2:], det[:, :4], img0.shape).round()
-                        for j in range(det.size()[0]):
-                            xyxy = det[j, :4].view(-1).tolist()
-                            x1v, y1v, x2v, y2v = int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3])
-                            # 边界检查
-                            x1v, y1v = max(0, x1v), max(0, y1v)
-                            x2v, y2v = min(w, x2v), min(h, y2v)
-                            if x2v > x1v and y2v > y1v:
-                                vehicle_candidates.append([x1v, y1v, x2v, y2v])
-            except Exception as _:
-                # 车辆检测失败时退化为原行为
-                vehicle_candidates = []
-        
+                detections.extend(self._detect_flow(frame, canvas, objects, timestamp, still))
+            except Exception:
+                logger.exception("Traffic flow detection failed")
+
+            if self.helmet_ready and objects:
+                try:
+                    with self.model_loader.inference_lock:
+                        canvas, helmets = self._detect_helmets(frame, canvas, objects, timestamp)
+                    detections.extend(helmets)
+                except Exception:
+                    logger.exception("Helmet detection failed")
+
+            try:
+                with self.model_loader.inference_lock:
+                    canvas, plates = self._detect_plates(frame, canvas, timestamp, objects, still)
+                detections.extend(plates)
+            except Exception:
+                logger.exception("Plate detection failed")
+
+            self._save_detections(
+                self._offset_detections(detections, frame_origin),
+                frame if snapshot_frame is None else snapshot_frame, still=still,
+            )
+            return canvas if draw else frame, detections
+
+    def _detect_plates(self, img0, orgimg, timestamp, objects, still):
+        h, w = img0.shape[:2]
+        img_size = 640
+        vehicle_candidates = []
+        if getattr(settings, 'LPR_USE_VEHICLE_DETECT', True):
+            vehicle_candidates = [
+                obj['box'] for obj in objects
+                if obj['class_id'] in FLOW_VEHICLE_TYPES and obj['confidence'] >= 0.35
+            ]
+
         # 预处理
         img = letterbox(img0, new_shape=img_size)[0]
         img = img[:, :, ::-1].transpose(2, 0, 1)  # BGR to RGB, to 3x416x416
@@ -2429,26 +1956,16 @@ class VideoProcessor:
         if img.ndimension() == 3:
             img = img.unsqueeze(0)
 
-        # Debug: Show Mode
-        cv2.putText(img0, "MODE: LPR", (w - 200, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
             
         # 推理
         pred = self.detect_model(img)[0]
         pred = non_max_suppression_face(pred, self.conf_thres, self.iou_thres)
         
         detections = []
-        try:
-            car_color, car_color_conf = get_color_and_score(self.car_color_model, img0, self.device)
-            # 转换为百分比整数
-            car_color_conf = int(car_color_conf * 100)
-        except Exception:
-            car_color = "Unknown"
-            car_color_conf = 0
-
         parking_role = None
         parking_lot_id = None
         parking_boxes = None
-        if self.camera_id:
+        if self.camera_id and not still:
             try:
                 role, lot_id = self._get_parking_role_and_lot()
                 if role in ['entry', 'exit'] and lot_id:
@@ -2463,17 +1980,11 @@ class VideoProcessor:
         for i, det in enumerate(pred):
             if len(det):
                 det[:, :4] = scale_coords(img.shape[2:], det[:, :4], img0.shape).round()
-                lm_start = 5
-                lm_end = det.size(1) - 1
-                det[:, lm_start:lm_end] = scale_coords_landmarks(img.shape[2:], det[:, lm_start:lm_end], img0.shape).round()
-                
                 for j in range(det.size()[0]):
                     try:
                         xyxy = det[j, :4].view(-1).tolist()
                         conf = float(det[j, 4].cpu().numpy()) # 置信度
                         plate_conf = int(conf * 100) # 车牌置信度百分比
-                        landmarks = det[j, lm_start:lm_end].view(-1).tolist()
-                        class_num = det[j, lm_end].cpu().numpy()
                         
                         x1, y1, x2, y2 = int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3])
                         
@@ -2520,7 +2031,11 @@ class VideoProcessor:
                             plate_color = "Unknown"
                         
                         # 计算静止时长
-                        static_duration = self._update_static_status(plate_no, (center_x, center_y), [x1, y1, x2, y2], timestamp)
+                        static_duration = 0.0
+                        if not still:
+                            static_duration = self._update_static_status(
+                                plate_no, (center_x, center_y), [x1, y1, x2, y2], timestamp,
+                            )
 
                         # 车辆框：优先采用车辆检测结果，否则回退到扩展法
                         vx1, vy1, vx2, vy2 = None, None, None, None
@@ -2595,23 +2110,6 @@ class VideoProcessor:
                             car_color = "Unknown"
                             car_color_conf = 0
 
-                        # 如果不显示叠加层，跳过绘制
-                        if not self.show_overlay:
-                            # 即使不绘制，也要记录检测结果
-                            detections.append({
-                                'plate': plate_no,
-                                'color': car_color,
-                                'plate_color': plate_color,
-                                'box': [x1, y1, x2, y2],
-                                'vehicle_box': [vx1, vy1, vx2, vy2],
-                                'score': conf,
-                                'color_conf': car_color_conf,
-                                'static_duration': static_duration,
-                                'timestamp': timestamp,
-                                'alarm_type': None # 默认无告警
-                            })
-                            continue
-
                         # 检查是否是重点车牌，如果是则标红
                         # 检查是否是静止超时，如果是则标黄
                         color = (0, 255, 0)
@@ -2627,7 +2125,7 @@ class VideoProcessor:
                         matched_alarm_track = None
                         
                         # 检查当前 OCR 结果是否在重点名单中
-                        is_ocr_hit = normalized_plate in self.alarm_plates
+                        is_ocr_hit = not still and normalized_plate in self.alarm_plates
                         
                         if is_ocr_hit:
                              # 如果 OCR 直接命中，更新或创建 confirmed_alarm_tracks
@@ -2645,7 +2143,7 @@ class VideoProcessor:
                                  }
                                  self.confirmed_alarm_tracks.append(new_track)
                                  matched_alarm_track = new_track
-                        else:
+                        elif not still:
                             # 如果 OCR 没命中，尝试空间匹配
                             for track in self.confirmed_alarm_tracks[:]:
                                 # 清理过期轨迹 (10秒) - 增加持久化时间防止重复弹窗
@@ -2679,7 +2177,7 @@ class VideoProcessor:
                         # 如果已经是红了 (alarm_type='plate')，就不需要变黄。
                         
                         is_static_alarmed = False
-                        track = self.vehicle_tracks.get(plate_no)
+                        track = None if still else self.vehicle_tracks.get(plate_no)
                         if track and track.get('is_alarmed'):
                             is_static_alarmed = True
                         
@@ -2753,6 +2251,9 @@ class VideoProcessor:
                                  pass
                         
                         detections.append({
+                            'kind': 'plate',
+                            'label': plate_no,
+                            'confidence': conf,
                             'plate': plate_no,
                             'color': car_color,
                             'plate_color': plate_color,
@@ -2767,6 +2268,8 @@ class VideoProcessor:
                             'rule_plate': matched_alarm_track['plate'] if matched_alarm_track else None # 传递正确规则车牌
                         })
 
+                        if orgimg is None:
+                            continue
                         if warning_text:
                             cv2.putText(orgimg, warning_text, (x1, y1 - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
                             

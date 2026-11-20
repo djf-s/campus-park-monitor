@@ -1,12 +1,14 @@
-import os
 import shutil
-import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 from PIL import Image
+
+from .model_loader import CORE_DIR, load_legacy_detector
+from .utils.datasets import letterbox
+from .utils.general import non_max_suppression, scale_coords
 
 try:
     from ultralytics import YOLO
@@ -18,17 +20,25 @@ except Exception as e:
     _ULTRALYTICS_IMPORT_ERROR = str(e)
 
 
-CORE_DIR = Path(__file__).resolve().parent
-if str(CORE_DIR) not in sys.path:
-    sys.path.append(str(CORE_DIR))
-
-from models.experimental import attempt_load
-from utils.datasets import letterbox
-from utils.general import non_max_suppression, scale_coords
+@torch.no_grad()
+def detect_coco_objects(model, device, image, img_size, confidence, iou, classes):
+    img = letterbox(image, new_shape=img_size)[0]
+    img = np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1))
+    img = torch.from_numpy(img).to(device).float().unsqueeze(0) / 255.0
+    pred = non_max_suppression(model(img)[0], confidence, iou, classes=classes)
+    det = pred[0]
+    if not len(det):
+        return []
+    det[:, :4] = scale_coords(img.shape[2:], det[:, :4], image.shape).round()
+    return [
+        {'box': [int(x1), int(y1), int(x2), int(y2)], 'confidence': float(score), 'class_id': int(cls)}
+        for x1, y1, x2, y2, score, cls in det.tolist()
+        if x2 > x1 and y2 > y1
+    ]
 
 
 class HelmetDetector:
-    def __init__(self, helmet_weights=None, person_bike_weights=None, cuda=True):
+    def __init__(self, helmet_weights=None, person_bike_weights=None, cuda=True, *, standalone=True):
         self.cuda = cuda and torch.cuda.is_available()
         self.device = torch.device('cuda' if self.cuda else 'cpu')
 
@@ -54,7 +64,7 @@ class HelmetDetector:
             if not _ULTRALYTICS_AVAILABLE:
                 raise RuntimeError(f"ultralytics not available: {_ULTRALYTICS_IMPORT_ERROR}")
             self._ensure_helmet_weights()
-            self._init_models()
+            self._init_models(standalone)
             self.initialized = True
         except Exception as e:
             self.init_error = str(e)
@@ -78,15 +88,13 @@ class HelmetDetector:
 
         raise FileNotFoundError(f"Helmet weights not found: {dst}")
 
-    def _init_models(self):
-        self.person_bike_model = attempt_load(self.person_bike_weights, map_location=self.device)
-        self.person_bike_model.eval()
-        if self.cuda:
-            self.person_bike_model = self.person_bike_model.to(self.device)
+    def _init_models(self, standalone):
+        if standalone:
+            self.person_bike_model = load_legacy_detector(self.person_bike_weights, self.device)
 
         self.helmet_model = YOLO(self.helmet_weights)
 
-    def detect(self, image_bgr):
+    def detect(self, image_bgr, objects=None):
         if not self.initialized:
             return []
 
@@ -94,7 +102,21 @@ class HelmetDetector:
             image_bgr = cv2.cvtColor(np.array(image_bgr), cv2.COLOR_RGB2BGR)
 
         h, w = image_bgr.shape[:2]
-        persons, bikes = self._detect_person_bike(image_bgr)
+        if objects is None:
+            objects = detect_coco_objects(
+                self.person_bike_model, self.device, image_bgr, self.img_size,
+                self.tracking_confidence, self.iou_thres, [0, 1, 3],
+            )
+        persons = [
+            {'bbox': obj['box'], 'conf': obj['confidence']}
+            for obj in objects if obj['class_id'] == 0 and obj['confidence'] >= self.person_confidence
+        ]
+        bikes = [
+            {'bbox': obj['box'], 'conf': obj['confidence']}
+            for obj in objects if obj['class_id'] in (1, 3) and obj['confidence'] >= self.bike_confidence
+        ]
+        if not persons or not bikes:
+            return []
         helmets = self._detect_with_helmet(image_bgr)
 
         results = []
@@ -183,40 +205,6 @@ class HelmetDetector:
                 results.append({'box': list(bbox), 'status': 'unknown', 'score': score})
 
         return results
-
-    def _detect_person_bike(self, image_bgr):
-        img_size = self.img_size
-        img = letterbox(image_bgr, new_shape=img_size)[0]
-        img = img[:, :, ::-1].transpose(2, 0, 1)
-        img = np.ascontiguousarray(img)
-        img = torch.from_numpy(img).to(self.device).float()
-        img /= 255.0
-        if img.ndimension() == 3:
-            img = img.unsqueeze(0)
-
-        with torch.no_grad():
-            pred = self.person_bike_model(img)[0]
-            # Class 0: Person, 1: Bicycle, 3: Motorcycle
-            pred = non_max_suppression(pred, self.tracking_confidence, self.iou_thres, classes=[0, 1, 3], multi_label=False)
-
-        persons = []
-        bikes = []
-
-        for det in pred:
-            if len(det) == 0:
-                continue
-            det[:, :4] = scale_coords(img.shape[2:], det[:, :4], image_bgr.shape).round()
-            for *xyxy, conf, cls in det:
-                cls_i = int(cls)
-                conf_f = float(conf)
-                x1, y1, x2, y2 = map(int, xyxy)
-                item = {'bbox': (x1, y1, x2, y2), 'conf': conf_f}
-                if cls_i == 0 and conf_f >= self.person_confidence:
-                    persons.append(item)
-                elif cls_i in [1, 3]: # Bicycle or Motorcycle
-                    bikes.append(item)
-
-        return persons, bikes
 
     def _detect_with_helmet(self, image_bgr):
         device = 0 if self.cuda else 'cpu'

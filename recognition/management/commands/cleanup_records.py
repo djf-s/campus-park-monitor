@@ -1,151 +1,123 @@
-from django.core.management.base import BaseCommand
-from django.utils import timezone
-from django.conf import settings
-from recognition.models import RecognitionEvent, AlarmEvent, SystemConfig, MonitorCamera
-import os
 import shutil
-import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
+from django.utils import timezone
+
+from recognition.media_paths import (
+    get_video_spool_dir,
+    resolve_video_path,
+    safe_delete_uploaded_video,
+)
+from recognition.models import AlarmEvent, HelmetViolation, MonitorCamera, RecognitionEvent, SystemConfig
+
+
 class Command(BaseCommand):
-    help = 'Clean up old recognition records, alarm logs, and snapshot files'
+    help = 'Clean up old recognition records, alarms, snapshots and temporary uploads'
 
     def add_arguments(self, parser):
         parser.add_argument(
             '--days',
             type=int,
             default=None,
-            help='Number of days of data to keep (default: read from config or 30)'
+            help='Number of days of data to keep (default: read from config or 30)',
         )
 
     def handle(self, *args, **options):
         days = options['days']
-        
-        # If days not provided via command line, try to get from SystemConfig
         if days is None:
             try:
                 days = int(SystemConfig.get('retention_days', default=30))
             except (ValueError, TypeError):
                 days = 30
-                
-        cutoff_date = timezone.now() - datetime.timedelta(days=days)
-        
-        self.stdout.write(f"Cleaning up data older than {days} days (before {cutoff_date})...")
+        if days < 0:
+            raise CommandError('Retention days must be non-negative.')
 
-        # 1. Clean Database Records
-        rec_count, _ = RecognitionEvent.objects.filter(timestamp__lt=cutoff_date).delete()
-        alarm_count, _ = AlarmEvent.objects.filter(created_at__lt=cutoff_date).delete()
-        
-        self.stdout.write(self.style.SUCCESS(f"Deleted {rec_count} recognition events"))
-        self.stdout.write(self.style.SUCCESS(f"Deleted {alarm_count} alarm events"))
+        cutoff = timezone.now() - timedelta(days=days)
+        self.stdout.write(f'Cleaning up data older than {days} days (before {cutoff})...')
 
-        # 2. Clean Snapshot Files
-        snapshot_root = os.path.join(settings.MEDIA_ROOT, 'snapshots')
-        if not os.path.exists(snapshot_root):
-            self.stdout.write("Snapshot directory does not exist, skipping file cleanup.")
-            return
+        _, deleted_rec = RecognitionEvent.objects.filter(timestamp__lt=cutoff).delete()
+        alarm_count, _ = AlarmEvent.objects.filter(created_at__lt=cutoff).delete()
+        alarm_count += deleted_rec.get(AlarmEvent._meta.label, 0)
+        helmet_count, _ = HelmetViolation.objects.filter(timestamp__lt=cutoff).delete()
+        self._report_deleted(deleted_rec.get(RecognitionEvent._meta.label, 0), 'recognition events')
+        self._report_deleted(alarm_count, 'alarm events')
+        self._report_deleted(helmet_count, 'helmet violations')
 
-        files_deleted = 0
-        dirs_deleted = 0
-        
-        # Iterate over date folders (YYYYMMDD)
-        for folder_name in os.listdir(snapshot_root):
-            folder_path = os.path.join(snapshot_root, folder_name)
-            if not os.path.isdir(folder_path):
-                continue
-                
-            # Parse date from folder name
-            try:
-                folder_date = datetime.datetime.strptime(folder_name, '%Y%m%d').date()
-                # Compare dates
-                if folder_date < cutoff_date.date():
-                    # Delete the entire folder
-                    shutil.rmtree(folder_path)
-                    dirs_deleted += 1
-                    self.stdout.write(f"Deleted snapshot folder: {folder_name}")
-                elif folder_date == cutoff_date.date():
-                    # Boundary date: delete individual files older than cutoff timestamp
-                    cutoff_ts = cutoff_date.timestamp()
-                    files_removed = 0
-                    for fname in os.listdir(folder_path):
-                        fpath = os.path.join(folder_path, fname)
-                        try:
-                            if os.path.isfile(fpath) and os.path.getmtime(fpath) < cutoff_ts:
-                                os.remove(fpath)
-                                files_removed += 1
-                        except OSError:
-                            pass
-                    
-                    if files_removed > 0:
-                        self.stdout.write(f"Cleaned {files_removed} old files in boundary folder: {folder_name}")
-                        
-                    # If folder is empty, remove it
-                    if not os.listdir(folder_path):
-                        os.rmdir(folder_path)
-                        dirs_deleted += 1
-                        self.stdout.write(f"Deleted empty snapshot folder: {folder_name}")
-            except ValueError:
-                # Skip folders that don't match date format
-                continue
-                
-        self.stdout.write(self.style.SUCCESS(f"Deleted {dirs_deleted} snapshot folders"))
+        self._report_deleted(self._clean_snapshots(cutoff), 'snapshot folders')
+        removed_devices, removed_videos = self._clean_videos(cutoff)
+        self._report_deleted(removed_devices, 'uploaded video device records')
+        self._report_deleted(removed_videos, 'uploaded video files')
 
-        def safe_delete_video(path_str):
-            try:
-                p = Path(str(path_str))
-                if not p.exists() or not p.is_file():
-                    return False
-                if p.suffix.lower() not in {'.mp4', '.avi', '.mov', '.mkv'}:
-                    return False
-                allowed_roots = []
-                try:
-                    allowed_roots.append((Path(str(settings.MEDIA_ROOT)) / 'uploads' / 'videos').resolve())
-                except Exception:
-                    pass
-                try:
-                    base_dir = getattr(settings, 'BASE_DIR', None)
-                    drive = Path(str(base_dir)).drive if base_dir else ''
-                    if drive:
-                        allowed_roots.append(Path(f"{drive}/lpr_media/uploads/videos").resolve())
-                except Exception:
-                    pass
-                rp = p.resolve()
-                if allowed_roots and not any(str(rp).lower().startswith(str(root).lower()) for root in allowed_roots):
-                    return False
-                p.unlink()
-                return True
-            except Exception:
-                return False
+    def _report_deleted(self, count, label):
+        self.stdout.write(self.style.SUCCESS(f'Deleted {count} {label}'))
 
-        deleted_video_files = 0
-        deleted_video_records = 0
-
-        qs = MonitorCamera.objects.filter(source_type='file', created_at__lt=cutoff_date)
-        for cam in qs:
-            if safe_delete_video(cam.source_address):
-                deleted_video_files += 1
-        deleted_video_records, _ = qs.delete()
-
-        self.stdout.write(self.style.SUCCESS(f"Deleted {deleted_video_records} uploaded video device records"))
-        self.stdout.write(self.style.SUCCESS(f"Deleted {deleted_video_files} uploaded video files"))
-
+    def _clean_snapshots(self, cutoff):
         try:
-            base_dir = getattr(settings, 'BASE_DIR', None)
-            drive = Path(str(base_dir)).drive if base_dir else ''
-            if drive:
-                spool_dir = Path(f"{drive}/lpr_media/uploads/videos")
-                if spool_dir.exists():
-                    cutoff_ts = cutoff_date.timestamp()
-                    for fp in spool_dir.glob('*'):
-                        try:
-                            if not fp.is_file():
-                                continue
-                            if fp.suffix.lower() not in {'.mp4', '.avi', '.mov', '.mkv'}:
-                                continue
-                            if fp.stat().st_mtime < cutoff_ts:
-                                fp.unlink()
-                                deleted_video_files += 1
-                        except Exception:
-                            continue
-        except Exception:
+            snapshot_root = Path(settings.MEDIA_ROOT).resolve() / 'snapshots'
+            if resolve_video_path(snapshot_root) != snapshot_root:
+                return 0
+            folders = list(snapshot_root.iterdir())
+        except FileNotFoundError:
+            return 0
+        except OSError as exc:
+            self.stderr.write(f'Snapshot cleanup skipped: {exc}')
+            return 0
+
+        deleted = 0
+        for folder in folders:
+            try:
+                folder_date = datetime.strptime(folder.name, '%Y%m%d').date()
+            except ValueError:
+                continue
+            try:
+                if not folder.is_dir() or resolve_video_path(folder) != folder:
+                    continue
+                if folder_date < cutoff.date():
+                    shutil.rmtree(folder)
+                    deleted += 1
+                elif folder_date == cutoff.date():
+                    for snapshot in folder.iterdir():
+                        if snapshot.is_file() and snapshot.lstat().st_mtime < cutoff.timestamp():
+                            snapshot.unlink(missing_ok=True)
+                    if not any(folder.iterdir()):
+                        folder.rmdir()
+                        deleted += 1
+            except OSError as exc:
+                self.stderr.write(f'Snapshot cleanup skipped {folder.name}: {exc}')
+        return deleted
+
+    def _clean_videos(self, cutoff):
+        file_devices = MonitorCamera.objects.filter(source_type='file')
+        expired_devices = file_devices.filter(
+            is_temporary=True, is_deleted=False, created_at__lt=cutoff,
+        ).exclude(status='online')
+        candidates = list(expired_devices.values_list('pk', 'source_address'))
+        _, deleted = expired_devices.filter(pk__in=[pk for pk, _ in candidates]).delete()
+
+        referenced = {
+            resolve_video_path(path)
+            for path in file_devices.values_list('source_address', flat=True).iterator()
+        }
+        removed = 0
+        for _, path in candidates:
+            if resolve_video_path(path) not in referenced and safe_delete_uploaded_video(path):
+                removed += 1
+
+        spool_dir = get_video_spool_dir(create=False)
+        try:
+            for path in spool_dir.iterdir():
+                try:
+                    if resolve_video_path(path) in referenced or path.stat().st_mtime >= cutoff.timestamp():
+                        continue
+                    if safe_delete_uploaded_video(path):
+                        removed += 1
+                except OSError:
+                    continue
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            self.stderr.write(f'Video spool cleanup skipped: {exc}')
+        return deleted.get(MonitorCamera._meta.label, 0), removed

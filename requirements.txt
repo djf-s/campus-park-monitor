@@ -1,21 +1,21 @@
-# Web Framework
-Django>=4.2
-django-bootstrap5
+# Python 3.12; keep PyTorch and torchvision in a matching release pair.
+Django>=5.2,<5.3
+django-bootstrap5==26.4
+PyMySQL==1.2.4
 
-# Database
-pymysql
-
-# Computer Vision & AI
-opencv-python
-torch
-torchvision
-pillow
-numpy
-pandas
-scipy
-thop
-tqdm
-pyyaml
-requests
-matplotlib
-seaborn
+# Local inference and tracking
+torch==2.15.0
+torchvision==0.29.2
+ultralytics==8.4.215
+opencv-python==5.1.0.95
+numpy==2.5.4
+pillow==13.0.0
+pandas==3.1.1
+scipy==1.18.1
+easydict==1.14
+matplotlib==3.11.2
+seaborn==0.13.2
+thop==0.1.1.post2209072238
+tqdm==4.70.1
+pyyaml==6.0.3
+requests==2.34.2

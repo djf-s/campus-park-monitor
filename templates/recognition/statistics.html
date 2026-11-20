@@ -6,7 +6,7 @@
 <div class="d-flex justify-content-between align-items-center mb-4">
     <div>
         <h4 class="mb-1"><i class="bi bi-bar-chart-line me-2"></i>数据统计</h4>
-        <p class="text-muted mb-0">查看车辆识别、流量统计及车位使用情况的详细报表</p>
+        <p class="text-muted mb-0">查看园区车牌识别、头盔检测、人流车流与停车场运营数据</p>
     </div>
     
     <div class="d-flex gap-2">
@@ -15,7 +15,7 @@
             <i class="bi bi-file-earmark-excel me-1"></i>导出数据
         </a>
         
-        {% if mode == 'parking' %}
+        {% if mode == 'parking' and user.is_active and user.is_superuser or mode == 'parking' and user.is_active and user.role == 'admin' %}
         <!-- Manage Parking Button -->
         <button type="button" class="btn btn-warning text-dark shadow-sm ms-2" data-bs-toggle="modal" data-bs-target="#parkingConfigModal">
             <i class="bi bi-gear-fill me-1"></i>管理车位
@@ -28,21 +28,6 @@
 <div class="card shadow-sm border-0 mb-4">
     <div class="card-body py-3">
         <div class="row g-3 align-items-center">
-            <!-- Mode Selection -->
-            <div class="col-md-auto">
-                <div class="btn-group" role="group">
-                    <a href="?mode=vehicle&period={{ period }}{% if selected_camera_id %}&camera_id={{ selected_camera_id }}{% endif %}" class="btn {% if mode == 'vehicle' %}btn-primary{% else %}btn-outline-primary{% endif %}">
-                        <i class="bi bi-car-front-fill me-1"></i>车辆识别
-                    </a>
-                    <a href="?mode=flow&period={{ period }}{% if selected_camera_id %}&camera_id={{ selected_camera_id }}{% endif %}" class="btn {% if mode == 'flow' %}btn-primary{% else %}btn-outline-primary{% endif %}">
-                        <i class="bi bi-people-fill me-1"></i>流量统计
-                    </a>
-                    <a href="?mode=parking&period={{ period }}{% if selected_camera_id %}&camera_id={{ selected_camera_id }}{% endif %}" class="btn {% if mode == 'parking' %}btn-primary{% else %}btn-outline-primary{% endif %}">
-                        <i class="bi bi-p-square-fill me-1"></i>车位统计
-                    </a>
-                </div>
-            </div>
-            
             <div class="col-md-auto ms-auto">
                 <form id="filterForm" method="get" class="d-flex gap-2 align-items-center">
                     <input type="hidden" name="mode" value="{{ mode }}">
@@ -158,6 +143,7 @@
 {% endif %}
 
 <!-- Parking Configuration Modal -->
+{% if user.is_active and user.is_superuser or user.is_active and user.role == 'admin' %}
 <div class="modal fade" id="parkingConfigModal" tabindex="-1">
     <div class="modal-dialog modal-lg modal-dialog-centered">
         <div class="modal-content border-0 shadow">
@@ -490,4 +476,5 @@
         {% endif %}
     });
 </script>
+{% endif %}
 {% endblock %}

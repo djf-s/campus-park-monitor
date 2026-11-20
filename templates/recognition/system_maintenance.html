@@ -64,12 +64,15 @@
                 <div class="row align-items-center">
                     <div class="col-md-8">
                         <h6 class="fw-bold">清理上传视频缓存</h6>
-                        <p class="text-muted mb-0 small">清理用户上传的临时视频文件。系统会自动清理24小时前的文件，您也可以手动立即清理以释放空间。</p>
+                        <p class="text-muted mb-0 small">清理超过 24 小时且未被任务或设备引用的临时视频文件。</p>
                     </div>
                     <div class="col-md-4 text-end">
-                        <a href="{% url 'clean_video_cache' %}" class="btn btn-outline-secondary" onclick="return confirm('确定要清理所有临时视频文件吗？正在运行的上传任务可能会中断。')">
-                            <i class="bi bi-trash2 me-1"></i>清理视频缓存
-                        </a>
+                        <form method="post" action="{% url 'clean_video_cache' %}" onsubmit="return confirm('确定要清理超过 24 小时且未被引用的临时视频文件吗？')">
+                            {% csrf_token %}
+                            <button type="submit" class="btn btn-outline-secondary mt-2 mt-md-0">
+                                <i class="bi bi-trash2 me-1"></i>清理视频缓存
+                            </button>
+                        </form>
                     </div>
                 </div>
             </div>

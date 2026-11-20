@@ -36,10 +36,7 @@
                                 实时监控
                             </a>
                             <ul class="dropdown-menu" aria-labelledby="monitorDropdown">
-                                <li><a class="dropdown-item" href="{% url 'monitor' %}">车辆识别监控</a></li>
-                                <li><a class="dropdown-item" href="{% url 'monitor_flow' %}">人流车流监控</a></li>
-                                <li><a class="dropdown-item" href="{% url 'monitor_helmet' %}">头盔检测监控</a></li>
-                                <li><a class="dropdown-item" href="{% url 'monitor' %}?mode=parking">车位管理监控</a></li>
+                                <li><a class="dropdown-item" href="{% url 'monitor' %}">园区全场景监控</a></li>
                             </ul>
                         </li>
 
@@ -48,15 +45,13 @@
                                 数据报表
                             </a>
                             <ul class="dropdown-menu" aria-labelledby="dataDropdown">
-                                <li><a class="dropdown-item" href="{% url 'history' %}">识别记录</a></li>
-                                <li><a class="dropdown-item" href="{% url 'alarm_history' %}">告警记录</a></li>
-                                <li><a class="dropdown-item" href="{% url 'helmet_history' %}">头盔检测记录</a></li>
+                                <li><a class="dropdown-item" href="{% url 'history' %}">综合事件记录</a></li>
                                 <li><hr class="dropdown-divider"></li>
                                 <li><a class="dropdown-item" href="{% url 'statistics' %}">数据统计</a></li>
                             </ul>
                         </li>
 
-                        {% if user.role == 'admin' %}
+                        {% if user.is_active and user.is_superuser or user.is_active and user.role == 'admin' %}
                         <li class="nav-item dropdown">
                             <a class="nav-link dropdown-toggle" href="#" id="systemDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">
                                 系统管理

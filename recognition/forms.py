@@ -4,11 +4,24 @@ from .models import AlarmRule, MonitorCamera
 class MonitorCameraForm(forms.ModelForm):
     class Meta:
         model = MonitorCamera
-        fields = ['name', 'source_type', 'source_address', 'mode', 'parking_lot', 'role', 'is_active', 'brightness', 'contrast', 'saturation', 'sharpness', 'target_fps', 'roi_area']
+        fields = ['name', 'source_type', 'source_address', 'run_mode', 'parking_lot', 'role', 'is_active', 'brightness', 'contrast', 'saturation', 'sharpness', 'target_fps', 'roi_area']
         widgets = {
             'source_address': forms.TextInput(attrs={'placeholder': '例如：rtsp://admin:password@192.168.1.10:554/...'}),
             'roi_area': forms.TextInput(attrs={'placeholder': 'x,y,w,h (例如: 100,100,640,480)'}),
         }
+
+    def clean_roi_area(self):
+        value = self.cleaned_data.get('roi_area')
+        if not value:
+            return value
+        try:
+            x, y, width, height = map(int, value.split(','))
+            if min(x, y) < 0 or min(width, height) <= 0:
+                raise ValueError
+        except ValueError as exc:
+            raise forms.ValidationError('ROI 格式为 x,y,w,h，宽高须大于 0') from exc
+        return f'{x},{y},{width},{height}'
+
 
 class AlarmRuleForm(forms.ModelForm):
     class Meta:

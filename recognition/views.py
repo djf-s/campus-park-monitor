@@ -1,5 +1,5 @@
 from django.shortcuts import render, redirect, get_object_or_404
-from django.urls import reverse
+from django.templatetags.static import static
 import shutil
 import tempfile
 import io
@@ -8,20 +8,18 @@ import re
 from pathlib import Path
 from django.core.management import call_command
 from django.http import FileResponse, StreamingHttpResponse, JsonResponse, HttpResponse
-from django.views.decorators import gzip
-from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.contrib import messages
-from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db import models
 from django.db.models import Count
 from django.db.models.functions import TruncHour, TruncDate, TruncWeek, TruncMonth
 from .models import MonitorCamera, RecognitionEvent, AlarmEvent, AlarmRule, AlarmSuppression, AlarmSound, TrafficFlowStat, ParkingLot, ParkingHistory, HelmetViolation, SystemConfig
 from .forms import AlarmRuleForm, MonitorCameraForm
-from .core.video_processor import VideoProcessor
+from .core.video_processor import FLOW_VEHICLE_TYPES, VideoProcessor
 from .core import global_state
+from .media_paths import VIDEO_SUFFIXES, get_video_spool_dir, resolve_video_path, safe_delete_uploaded_video
 import subprocess
 import threading
 import csv
@@ -32,7 +30,7 @@ import os
 
 # --- Permissions ---
 def is_admin(user):
-    return user.is_active and getattr(user, 'role', '') == 'admin'
+    return user.is_active and (user.is_superuser or getattr(user, 'role', '') == 'admin')
 
 def admin_required(function=None):
     """
@@ -48,16 +46,16 @@ def admin_required(function=None):
     return actual_decorator
 
 @login_required
-@admin_required
+@require_http_methods(["GET"])
 def get_alarm_sounds(request):
     sounds = AlarmSound.objects.all().order_by('-is_default', '-created_at')
     data = []
     
-    # 添加默认在线音频
+    # 本地提示音，不依赖第三方站点
     data.append({
         'id': 'default_online',
-        'name': '系统默认 (在线)',
-        'url': 'https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3',
+        'name': '系统默认',
+        'url': static('sounds/alarm.wav'),
         'is_custom': False
     })
     
@@ -73,7 +71,7 @@ def get_alarm_sounds(request):
 
 @login_required
 @admin_required
-@csrf_exempt
+@require_http_methods(['POST'])
 def upload_alarm_sound(request):
     if request.method == 'POST' and request.FILES.get('file'):
         try:
@@ -83,7 +81,9 @@ def upload_alarm_sound(request):
                  return JsonResponse({'status': 'error', 'message': '仅支持 mp3, wav, ogg 格式'}, status=400)
                  
             # 如果没有名字，使用文件名
-            name = request.POST.get('name', audio_file.name)
+            if audio_file.size > 10 * 1024 * 1024:
+                return JsonResponse({'status': 'error', 'message': '告警音频不能超过 10 MB'}, status=400)
+            name = (request.POST.get('name') or audio_file.name)[:100]
             
             sound = AlarmSound.objects.create(name=name, file=audio_file)
             
@@ -100,7 +100,8 @@ def upload_alarm_sound(request):
     return JsonResponse({'status': 'error', 'message': 'Invalid request'}, status=400)
 
 @login_required
-@csrf_exempt
+@admin_required
+@require_http_methods(['POST'])
 def delete_alarm_sound(request, pk):
     if request.method == 'POST':
         try:
@@ -119,92 +120,109 @@ def delete_alarm_sound(request, pk):
 import cv2
 import numpy as np
 import uuid
-import os
 from django.conf import settings
-from django.core.files.storage import default_storage
-from django.core.files.base import ContentFile
 from django.views.decorators.http import require_GET
-from django.views.decorators.csrf import csrf_exempt
-import traceback
 import time
 import logging
 
-# ... (前部分代码保持不变) ...
 
-# 全局存储处理器实例，避免重复加载模型
+# Runtime registry is local to the Django process serving the streams.
 processors = {}
-
+_processor_lock = threading.RLock()
 logger = logging.getLogger(__name__)
 
-def _cleanup_task_resources(task_id):
-    """
-    停止任务并清理相关资源（如果是临时上传文件则删除）
-    """
-    path_to_delete = None
-    if task_id in processors:
-        p = processors[task_id]
-        path_to_delete = getattr(p, 'source', None)
-        try:
-            p.stop()
-        except Exception as e:
-            logger.error(f"Error stopping processor {task_id}: {e}")
-        del processors[task_id]
-    
-    # 如果是临时任务（UUID字符串），尝试删除文件
-    # 注意：MonitorCamera 的 ID 是 int，只有上传任务是 str (uuid)
-    if isinstance(task_id, str) and not task_id.isdigit():
-        if path_to_delete:
-             _safe_delete_uploaded_video(path_to_delete)
-        else:
-             # 尝试构建路径
-             try:
-                 spool_path = _get_video_spool_dir() / f"{task_id}.mp4"
-                 if spool_path.exists():
-                     _safe_delete_uploaded_video(str(spool_path))
-             except Exception:
-                 pass
 
-def _get_video_spool_dir():
-    base_dir = getattr(settings, 'BASE_DIR', None)
-    if base_dir:
-        try:
-            drive = Path(str(base_dir)).drive
-        except Exception:
-            drive = ''
-    else:
-        drive = ''
-    if drive:
-        root = Path(f"{drive}/lpr_media/uploads/videos")
-    else:
-        root = Path(tempfile.gettempdir()) / 'lpr_media' / 'uploads' / 'videos'
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+def _stop_processor(key):
+    with _processor_lock:
+        processor = processors.pop(key, None)
+        if processor is not None:
+            processor.stop()
 
-def _safe_delete_uploaded_video(path_str):
-    if not path_str:
-        return False
+
+def _video_references():
+    return {
+        resolve_video_path(path)
+        for path in MonitorCamera.objects.filter(source_type='file').values_list('source_address', flat=True)
+    } | {resolve_video_path(p.source) for p in processors.copy().values() if getattr(p, 'source', None)}
+
+
+def _task_path(task_id):
     try:
-        p = Path(str(path_str))
-        if not p.exists() or not p.is_file():
-            return False
-        if p.suffix.lower() not in {'.mp4', '.avi', '.mov', '.mkv'}:
-            return False
-        allowed_roots = []
+        if str(uuid.UUID(task_id)) != task_id:
+            return None
+    except (ValueError, TypeError, AttributeError):
+        return None
+    root = get_video_spool_dir(create=False)
+    for suffix in VIDEO_SUFFIXES:
+        path = root / f'{task_id}{suffix}'
+        if path.is_file():
+            return path
+    return None
+
+
+def _owns_task(request, task_id):
+    return isinstance(task_id, str) and task_id in request.session.get('video_tasks', ())
+
+
+def _roi(value):
+    if not value:
+        return None
+    parts = tuple(int(x.strip()) for x in value.split(','))
+    if len(parts) != 4 or min(parts[:2]) < 0 or min(parts[2:]) <= 0:
+        raise ValueError('ROI 格式为 x,y,w,h，宽高须大于 0')
+    return parts
+
+
+_DETECTION_LABELS = {
+    'helmet': {
+        'no_helmet': '未戴头盔', 'wearing_helmet': '已戴头盔', 'unknown': '头盔状态待确认',
+    },
+    'flow': {'Person': '行人', 'Car': '汽车', 'Bus': '巴士', 'Truck': '货车'},
+}
+
+
+def _present_detection(det):
+    kind = det.get('kind', 'plate')
+    plate = det.get('plate') or ''
+    label = det.get('label') or plate
+    if kind != 'plate':
+        translations = _DETECTION_LABELS.get(kind, {})
+        label = translations.get(label, translations.get(plate, label))
+        if det.get('track_id') is not None and kind == 'flow':
+            label = f"{label} #{det['track_id']}"
+    return {**det, 'kind': kind, 'label': label, 'plate': plate,
+            'confidence': det.get('confidence', det.get('score'))}
+
+
+def _configure_camera(processor, camera):
+    processor.update_params(
+        brightness=camera.brightness, contrast=camera.contrast,
+        saturation=camera.saturation, sharpness=camera.sharpness,
+        roi=_roi(camera.roi_area), target_fps=camera.target_fps,
+        run_mode=camera.run_mode,
+    )
+
+
+def _save_uploaded_video(upload, stem):
+    suffix = Path(upload.name).suffix.lower()
+    if suffix not in VIDEO_SUFFIXES:
+        raise ValueError('请选择 MP4、AVI、MOV 或 MKV 视频')
+    path = get_video_spool_dir() / (stem + suffix)
+    try:
+        with path.open('xb') as stream:
+            for chunk in upload.chunks():
+                stream.write(chunk)
+        cap = cv2.VideoCapture(str(path))
         try:
-            allowed_roots.append((Path(str(settings.MEDIA_ROOT)) / 'uploads' / 'videos').resolve())
-        except Exception:
-            pass
-        try:
-            allowed_roots.append(_get_video_spool_dir().resolve())
-        except Exception:
-            pass
-        rp = p.resolve()
-        if allowed_roots and not any(str(rp).lower().startswith(str(root).lower()) for root in allowed_roots):
-            return False
-        p.unlink()
-        return True
+            ok, _ = cap.read()
+        finally:
+            cap.release()
+        if not ok:
+            raise ValueError('视频无法读取或编码不受支持')
     except Exception:
-        return False
+        safe_delete_uploaded_video(path)
+        raise
+    return path
 
 def _make_jpeg_bytes(text):
     img = np.zeros((360, 640, 3), dtype=np.uint8)
@@ -221,262 +239,124 @@ def _placeholder_stream(message):
                b'Content-Type: image/jpeg\r\n\r\n' + jpg + b'\r\n')
         time.sleep(1.0)
 
-def get_camera_stream(camera_id):
-    if camera_id not in processors:
-        camera = MonitorCamera.objects.get(id=camera_id)
-        # 传入 camera_id 以便入库
-        processors[camera_id] = VideoProcessor(camera.source_address, camera_id=camera_id)
-        
-        # 确保模式被设置 (尤其是刚上传的视频)
-        if hasattr(camera, 'mode') and camera.mode:
-            processors[camera_id].set_mode(camera.mode)
-        
-        # 初始化参数
-        roi_tuple = None
-        if camera.roi_area:
-            try:
-                parts = [int(x.strip()) for x in camera.roi_area.split(',')]
-                if len(parts) == 4:
-                    roi_tuple = tuple(parts)
-            except:
-                pass
-                
-        processors[camera_id].update_params(
-            brightness=camera.brightness,
-            contrast=camera.contrast,
-            saturation=camera.saturation,
-            sharpness=camera.sharpness,
-            roi=roi_tuple,
-            target_fps=camera.target_fps,
-            run_mode=camera.run_mode
-        )
-        
-    return processors[camera_id].process_stream()
 
-def get_task_stream(task_id, seek_time=None, overlay=None, mode=None):
-    """
-    专门用于处理上传视频任务的流生成器
-    task_id 对应文件名
-    """
-    if task_id not in processors:
-        spool_path = str(_get_video_spool_dir() / f"{task_id}.mp4")
-        if os.path.exists(spool_path):
-            video_path = spool_path
-        else:
-            video_rel = f'uploads/videos/{task_id}.mp4'
-            try:
-                video_path = default_storage.path(video_rel)
-            except Exception:
-                video_path = str(settings.MEDIA_ROOT / 'uploads' / 'videos' / f"{task_id}.mp4")
-        if not os.path.exists(video_path):
-            logger.warning(f"task video not found task_id={task_id} path={video_path}")
-            return _placeholder_stream('未找到上传文件')
-            
-        try:
-            p = VideoProcessor(video_path, camera_id=None)
-            if mode:
-                p.set_mode(mode)
-            # 默认设置为播放优先，确保上传视频流畅播放
-            p.update_params(run_mode='play_first')
-            processors[task_id] = p
-            logger.info(f"task video processor created task_id={task_id} path={video_path} mode={mode}")
-        except Exception as e:
-            logger.exception(f"Failed to initialize VideoProcessor for task_id={task_id}: {e}")
-            return _placeholder_stream(f'分析服务启动失败: {str(e)[:20]}...')
-    
-    # Update mode if provided (for existing processors too)
-    if mode and task_id in processors:
-        processors[task_id].set_mode(mode)
+def get_camera_stream(camera):
+    with _processor_lock:
+        if not MonitorCamera.objects.filter(pk=camera.pk, is_active=True, is_deleted=False).exists():
+            return _placeholder_stream('设备未启用')
+        processor = processors.get(camera.pk)
+        if processor is None:
+            processor = VideoProcessor(camera.source_address, camera_id=camera.pk)
+            _configure_camera(processor, camera)
+            processors[camera.pk] = processor
+    return processor.process_stream()
 
-    # 如果有 seek 请求，设置处理器状态
-    if seek_time is not None and task_id in processors:
-        try:
-            processors[task_id].seek(seek_time)
-        except Exception as e:
-            logger.warning(f"Failed to seek task_id={task_id}: {e}")
-    
-    # 处理叠加层开关
-    if overlay is not None and task_id in processors:
-        try:
-            processors[task_id].set_overlay(int(overlay))
-            # 如果只是切换开关，不需要重新建立流连接，返回简单的 JSON 响应即可
-            # 除非是页面刷新首次加载，但那时 overlay 通常为 None
-            if overlay is not None:
-                return JsonResponse({'status': 'ok', 'overlay': overlay})
-        except Exception as e:
-            logger.warning(f"Failed to set overlay task_id={task_id}: {e}")
-
-    try:
-        gen = processors[task_id].process_stream()
-    except Exception as e:
-        logger.exception(f"Failed to start stream for task_id={task_id}: {e}")
-        return _placeholder_stream(f'流生成失败: {str(e)[:20]}...')
-        
-    return StreamingHttpResponse(gen, content_type='multipart/x-mixed-replace; boundary=frame')
 
 @login_required
+@require_GET
 def upload_center(request):
-    """
-    上传中心页面。
-    如果是 GET 请求，说明是新开页面或刷新，清理之前的临时任务。
-    """
-    if request.method == 'GET':
-        for key in list(processors.keys()):
-            if isinstance(key, str) and not key.isdigit():
-                _cleanup_task_resources(key)
     return render(request, 'recognition/upload_center.html')
 
+
 @login_required
+@require_http_methods(['POST'])
 def upload_image(request):
-    if request.method == 'POST' and request.FILES.get('image'):
-        image_file = request.FILES['image']
-        
-        # 读取图片数据
-        img_data = image_file.read()
-        nparr = np.frombuffer(img_data, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        
-        if img is None:
-            messages.error(request, '无效的图片文件')
-            return redirect('upload_center')
-            
-        # 调用 VideoProcessor 进行处理
-        # 实例化一个临时的处理器 (利用单例模型加载，开销很小)
-        processor = VideoProcessor()
-        processed_img, detections = processor.detect_and_draw(img)
-        
-        # 编码回图片
-        ret, buffer = cv2.imencode('.jpg', processed_img)
-        img_base64 = base64.b64encode(buffer).decode('utf-8')
-        
-        # 准备结果数据
-        results = []
-        for det in detections:
-            results.append({
-                'plate': det['plate'],
-                'color': det['color'],
-                'confidence': 0.95 # 模拟
-            })
-            
-        return render(request, 'recognition/upload_center.html', {
-            'processed_image': img_base64,
-            'results': results
-        })
-        
-    return redirect('upload_center')
+    image_file = request.FILES.get('image')
+    if not image_file or image_file.size > 20 * 1024 * 1024:
+        messages.error(request, '请选择不超过 20 MB 的图片')
+        return redirect('upload_center')
+    try:
+        img = cv2.imdecode(np.frombuffer(image_file.read(), np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error:
+        img = None
+    if img is None or img.shape[0] * img.shape[1] > 30_000_000:
+        messages.error(request, '图片无效或尺寸过大')
+        return redirect('upload_center')
+    try:
+        processed, detections = VideoProcessor().detect_unified(img, still=True)
+        ok, buffer = cv2.imencode('.jpg', processed)
+        if not ok:
+            raise ValueError('结果图片编码失败')
+    except Exception:
+        logger.exception('Image analysis failed')
+        messages.error(request, '图片分析失败，请检查识别服务后重试')
+        return redirect('upload_center')
+    return render(request, 'recognition/upload_center.html', {
+        'processed_image': base64.b64encode(buffer).decode('ascii'),
+        'results': [_present_detection(det) for det in detections],
+        'people_count': sum(det.get('kind') == 'flow' and det.get('class_id') == 0 for det in detections),
+        'vehicle_count': sum(det.get('kind') == 'flow' and det.get('class_id') in FLOW_VEHICLE_TYPES for det in detections),
+    })
+
 
 @login_required
+@require_http_methods(['POST'])
 def upload_video(request):
-    if request.method == 'POST' and request.FILES.get('video'):
-        video_file = request.FILES['video']
-        mode = request.POST.get('mode', 'lpr') # Get selected mode
-        
-        # 自动清理旧的临时文件 (>24小时)
-        try:
-             spool_dir = _get_video_spool_dir()
-             now = time.time()
-             if spool_dir.exists():
-                 for f in spool_dir.glob("*.mp4"):
-                     # 检查最后修改时间
-                     if now - f.stat().st_mtime > 86400: # 24 hours
-                         try:
-                             f.unlink()
-                         except Exception:
-                             pass
-        except Exception:
-             pass
+    upload = request.FILES.get('video')
+    if upload is None:
+        messages.error(request, '请选择视频文件')
+        return redirect('upload_center')
+    task_id = str(uuid.uuid4())
+    try:
+        _save_uploaded_video(upload, task_id)
+    except (ValueError, OSError) as exc:
+        messages.error(request, str(exc))
+        return redirect('upload_center')
+    request.session['video_tasks'] = [*request.session.get('video_tasks', ())[-49:], task_id]
+    return render(request, 'recognition/upload_center.html', {'video_task_id': task_id})
 
-        # 保存视频文件
-        task_id = str(uuid.uuid4())
-        dst_path = _get_video_spool_dir() / f"{task_id}.mp4"
-        with open(dst_path, 'wb') as f:
-            for chunk in video_file.chunks():
-                f.write(chunk)
-        
-        messages.success(request, '视频上传成功，正在开始分析...')
-        return render(request, 'recognition/upload_center.html', {
-            'video_task_id': task_id,
-            'mode': mode
-        })
-        
-    return redirect('upload_center')
 
-@csrf_exempt
+@login_required
+@require_GET
 def video_feed_task(request, task_id):
-    print(f"DEBUG: video_feed_task called for {task_id}")
-    seek_time = request.GET.get('seek')
+    if not _owns_task(request, task_id):
+        return HttpResponse(status=404)
+    with _processor_lock:
+        processor = processors.get(task_id)
+        if processor is None:
+            path = _task_path(task_id)
+            if path is None:
+                return HttpResponse(status=404)
+            processor = VideoProcessor(str(path))
+            processor.update_params(run_mode='play_first')
+            processors[task_id] = processor
     overlay = request.GET.get('overlay')
-    mode = request.GET.get('mode')
-    return get_task_stream(task_id, seek_time, overlay, mode=mode)
+    if overlay in {'0', '1'}:
+        processor.set_overlay(overlay == '1')
+        return JsonResponse({'status': 'ok'})
+    if request.GET.get('seek') is not None:
+        try:
+            processor.seek(float(request.GET['seek']))
+        except ValueError:
+            return HttpResponse(status=400)
+    return StreamingHttpResponse(processor.process_stream(),
+                                 content_type='multipart/x-mixed-replace; boundary=frame')
 
+
+@login_required
 @require_GET
 def task_detections_api(request, task_id):
-    p = processors.get(task_id)
-    if not p:
-        return JsonResponse({'detections': [], 'timestamp': 0.0})
-    # logger.debug(f"task_detections_api task_id={task_id} count={len(p.last_detections)}")
+    if not _owns_task(request, task_id):
+        return JsonResponse({'detections': []}, status=404)
+    processor = processors.get(task_id)
+    stats = getattr(processor, 'session_flow_stats', {}) or {}
     return JsonResponse({
-        'detections': p.last_detections,
-        'timestamp': p.current_video_time
+        'detections': [_present_detection(det) for det in processor.last_detections] if processor else [],
+        'timestamp': processor.current_video_time if processor else 0.0,
+        'duration': processor.duration if processor else 0.0,
+        'people_count': stats.get('person', 0),
+        'vehicle_count': stats.get('vehicle', 0),
     })
 
-@require_GET
-def task_status_api(request, task_id):
-    # 1. 优先检查缓存的处理器，如果存在说明已经打开成功
-    if task_id in processors:
-        return JsonResponse({
-            'exists': True, 
-            'opened': True, 
-            'first_frame_ok': True, 
-            'backend_used': 'cached'
-        })
-
-    spool_path = str(_get_video_spool_dir() / f"{task_id}.mp4")
-    if os.path.exists(spool_path):
-        video_path = spool_path
-    else:
-        video_rel = f'uploads/videos/{task_id}.mp4'
-        try:
-            video_path = default_storage.path(video_rel)
-        except Exception:
-            video_path = str(settings.MEDIA_ROOT / 'uploads' / 'videos' / f"{task_id}.mp4")
-    exists = os.path.exists(video_path)
-    
-    # 简化逻辑：只要文件存在，就认为可以尝试播放
-    # 具体的打开错误由 video_feed_task 处理并返回占位流
-    status = {
-        'exists': exists, 
-        'opened': exists, 
-        'first_frame_ok': exists, 
-        'backend_used': None
-    }
-    
-    if not status['exists']:
-        status['suggestion'] = '未找到上传文件，可能是保存失败或路径异常'
-        
-    return JsonResponse(status)
 
 @login_required
 @require_GET
-def processor_debug_api(request, target_id):
-    key = int(target_id) if target_id.isdigit() else target_id
-    p = processors.get(key)
-    if not p:
-        return JsonResponse({'exists': False})
-    flow_model_loaded = getattr(p, 'flow_model', None) is not None
-    deepsort_loaded = getattr(p, 'deepsort', None) is not None
-    return JsonResponse({
-        'exists': True,
-        'mode': getattr(p, 'mode', None),
-        'flow_ready': bool(getattr(p, 'flow_ready', False)),
-        'flow_model_loaded': flow_model_loaded,
-        'deepsort_loaded': deepsort_loaded,
-        'flow_init_error': getattr(p, 'flow_init_error', None),
-        'last_flow_save_error': getattr(p, 'last_flow_save_error', None),
-        'cap_backend': getattr(p, 'cap_backend', None),
-        'timestamp': getattr(p, 'current_video_time', 0.0),
-        'duration': getattr(p, 'duration', 0.0),
-    })
+def task_status_api(request, task_id):
+    if not _owns_task(request, task_id):
+        return JsonResponse({'exists': False}, status=404)
+    exists = _task_path(task_id) is not None
+    # Upload probes the first frame before a task is issued.
+    return JsonResponse({'exists': exists, 'opened': exists, 'first_frame_ok': exists})
 
 @login_required
 @require_GET
@@ -497,15 +377,16 @@ def monitor_live_api(request):
             AlarmSuppression.objects.filter(end_time__gt=now).values_list('plate', flat=True)
         )
         
+        since = now - datetime.timedelta(seconds=30)
         # 获取最近一段时间内未处理的告警
         # 优化：为了避免重复弹窗，前端会检查 alarm.id，但后端也可以做一些过滤
         # 这里返回最近的所有未处理告警，前端负责去重
         recent_alarms_qs = AlarmEvent.objects.filter(
             status='new',
-            created_at__gte=now - datetime.timedelta(seconds=30),
+            created_at__gte=since,
             rule__isnull=False
-        ).select_related('rule', 'recognition_event', 'recognition_event__camera').order_by('-created_at')
-        
+        ).select_related('rule', 'recognition_event', 'recognition_event__camera').order_by('-created_at', '-pk')[:25]
+
         recent_alarms = []
         for alarm in recent_alarms_qs:
             plate_number = ''
@@ -519,68 +400,68 @@ def monitor_live_api(request):
                 'plate': plate_number,
                 'message': alarm.message,
                 'time': alarm.created_at.strftime('%H:%M:%S'),
+                '_sort': alarm.created_at,
                 'type': alarm.rule.rule_type
             })
             
-        # [NEW] 从数据库获取所有活跃的监控源，确保页面刷新后能恢复
-        active_cameras = MonitorCamera.objects.filter(is_active=True)
+        active_cameras = MonitorCamera.objects.filter(is_active=True, is_deleted=False)
+        recent_helmets = HelmetViolation.objects.filter(
+            timestamp__gte=since, camera__in=active_cameras, is_correct__isnull=True,
+        ).select_related('camera').order_by('-timestamp', '-pk')[:15]
+        for violation in recent_helmets:
+            recent_alarms.append({
+                'id': f'helmet:{violation.pk}',
+                'plate': '',
+                'message': f'{violation.camera.name} · 检测到骑行人员未戴头盔',
+                'time': violation.timestamp.strftime('%H:%M:%S'),
+                '_sort': violation.timestamp,
+                'type': 'helmet',
+            })
+        recent_alarms.sort(key=lambda item: item.pop('_sort'), reverse=True)
+        running = processors.copy()
         for camera in active_cameras:
-            # 如果该摄像头不在 processors 中，添加一个基本条目
-            if camera.id not in processors:
-                data[camera.id] = {
-                    'timestamp': 0.0,
-                    'duration': 0.0,
-                    'mode': camera.mode or 'lpr',
-                    'name': camera.name,
-                    'source': camera.source_address,
-                    'status': 'pending'  # 标记为待启动状态
-                }
-        
-        for cam_id, processor in processors.items():
-            # ... (existing logic)
-            # 收集该摄像头的最新检测
-            # 注意：last_detections 可能包含多个目标
-            if processor.last_detections:
-                for det in processor.last_detections:
-                    # 构造标准化的事件对象
-                    plate_text = det.get('plate', 'Unknown')
-                    # 如果是 Flow 模式，plate 字段可能就是类别名 (e.g. Car, Person)
-                    alarm_type = det.get('alarm_type', 'normal')
-                    is_new_alarm = bool(det.get('is_new_alarm', False))
-                    try:
-                        if alarm_type in ('plate', 'static') and is_new_alarm and suppressed_plates:
-                            rule_plate = det.get('rule_plate') or plate_text or ''
-                            normalized_plate = str(rule_plate).replace(" ", "").upper()
-                            if normalized_plate and normalized_plate in suppressed_plates:
-                                is_new_alarm = False
-                    except Exception:
-                        pass
-                    
-                    active_events.append({
-                        'camera_id': cam_id,
-                        'plate': plate_text,
-                        'color': det.get('color', 'Unknown'),
-                        'plate_color': det.get('plate_color', 'Unknown'),
-                        'score': int(det.get('score', 0) * 100), # 转换为百分比整数
-                        'color_conf': det.get('color_conf', 0),
-                        'static_duration': round(det.get('static_duration', 0.0), 1),
-                        'timestamp': det.get('timestamp', 0.0),
-                        'alarm_type': alarm_type, # 新增：传递告警类型
-                        'is_new_alarm': is_new_alarm,
-                        'alarm_key': f"{cam_id}:{round(float(det.get('timestamp', 0.0) or 0.0), 3)}:{alarm_type}:{plate_text}"
-                    })
-            
-            # 收集状态信息
+            cam_id = camera.pk
+            processor = running.get(cam_id)
+            stats = getattr(processor, 'session_flow_stats', {}) or {}
+            people = int(stats.get('person', 0) or 0)
+            vehicles = int(stats.get('vehicle', 0) or 0)
+            totals['person'] += people
+            totals['vehicle'] += vehicles
             data[cam_id] = {
-                'timestamp': processor.current_video_time,
-                'duration': processor.duration,
-                'mode': getattr(processor, 'mode', 'lpr'),
-                'flow_stats': getattr(processor, 'session_flow_stats', None) if getattr(processor, 'mode', 'lpr') == 'flow' else None
+                'timestamp': processor.current_video_time if processor else 0.0,
+                'duration': processor.duration if processor else 0.0,
+                'name': camera.name,
+                'status': camera.status if processor else 'pending',
+                'flow_stats': stats,
+                'people_count': people,
+                'vehicle_count': vehicles,
             }
-            if data[cam_id]['mode'] == 'flow':
-                stats = data[cam_id]['flow_stats'] or {}
-                totals['person'] += int(stats.get('person', 0) or 0)
-                totals['vehicle'] += int(stats.get('vehicle', 0) or 0)
+            if processor is None:
+                continue
+            for raw_detection in processor.last_detections or ():
+                det = _present_detection(raw_detection)
+                plate_text = det['plate']
+                alarm_type = det.get('alarm_type', 'normal')
+                rule_plate = det.get('rule_plate') or plate_text
+                alarm_suppressed = (alarm_type in ('plate', 'static')
+                                    and str(rule_plate).replace(' ', '').upper() in suppressed_plates)
+                confidence = det.get('confidence', det.get('score'))
+                active_events.append({
+                    'camera_id': cam_id,
+                    'kind': det.get('kind', 'plate'),
+                    'label': det['label'],
+                    'plate': plate_text,
+                    'color': det.get('color', ''),
+                    'plate_color': det.get('plate_color', ''),
+                    'confidence': confidence,
+                    'score': round(confidence * 100) if confidence is not None else None,
+                    'color_conf': det.get('color_conf', 0),
+                    'static_duration': round(det.get('static_duration') or 0.0, 1),
+                    'timestamp': det.get('timestamp', 0.0),
+                    'alarm_type': alarm_type,
+                    'is_new_alarm': bool(det.get('is_new_alarm')) and not alarm_suppressed,
+                    'alarm_key': f"{cam_id}:{det.get('timestamp', 0)}:{alarm_type}:{plate_text}",
+                })
 
         # [NEW] Parking Statistics
         parking_stats = []
@@ -610,7 +491,7 @@ def monitor_live_api(request):
         return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
 
 @login_required
-@csrf_exempt
+@require_http_methods(["POST"])
 def control_camera_api(request):
     """
     轻量级控制接口：Seek, Pause (暂未实现)
@@ -628,6 +509,9 @@ def control_camera_api(request):
             except:
                 target_id = camera_id # 可能是 task_id
                 
+            if ((isinstance(target_id, int) and not is_admin(request.user))
+                    or (not isinstance(target_id, int) and not _owns_task(request, target_id))):
+                return JsonResponse({'status': 'error', 'message': '没有操作权限'}, status=403)
             if target_id in processors:
                 processor = processors[target_id]
                 if action == 'seek':
@@ -640,7 +524,7 @@ def control_camera_api(request):
     return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
 
 @login_required
-@csrf_exempt
+@require_http_methods(["POST"])
 def set_overlay_api(request):
     """
     设置是否显示叠加层
@@ -656,6 +540,9 @@ def set_overlay_api(request):
             except:
                 target_id = camera_id
                 
+            if ((isinstance(target_id, int) and not is_admin(request.user))
+                    or (not isinstance(target_id, int) and not _owns_task(request, target_id))):
+                return JsonResponse({'status': 'error', 'message': '没有操作权限'}, status=403)
             if target_id in processors:
                 processors[target_id].set_overlay(enabled)
                 return JsonResponse({'status': 'success'})
@@ -664,52 +551,41 @@ def set_overlay_api(request):
             return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
     return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
 
+
 @login_required
-@csrf_exempt
+@require_http_methods(['POST'])
 def stop_camera_api(request):
-    """停止指定的摄像头或视频任务，并从数据库中移除"""
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            camera_id = data.get('camera_id')
-            
-            # 尝试转换为 int
-            try:
-                target_id = int(camera_id)
-            except:
-                target_id = camera_id
-                
-            # 1. 停止运行中的处理器 (如果是任务，还会清理文件)
-            if target_id in processors:
-                _cleanup_task_resources(target_id)
-                logger.info(f"Stopped processor for {target_id}")
-            
-            # 2. [FIX] 从数据库中彻底删除设备记录
-            # 只有这样，刷新页面后才不会再次出现
-            if isinstance(target_id, int):
-                try:
-                    cam = MonitorCamera.objects.filter(id=target_id).first()
-                    if cam and cam.source_type == 'file':
-                        _safe_delete_uploaded_video(cam.source_address)
-                    count, _ = MonitorCamera.objects.filter(id=target_id).delete()
-                    if count > 0:
-                        logger.info(f"Deleted MonitorCamera {target_id} from database")
-                except Exception as e:
-                    logger.error(f"Failed to delete MonitorCamera {target_id}: {e}")
-            
-            return JsonResponse({'status': 'success'})
-        except Exception as e:
-            logger.exception("Error stopping camera")
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-    return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
+    try:
+        target = json.loads(request.body)['camera_id']
+    except (ValueError, TypeError, KeyError):
+        return JsonResponse({'status': 'error', 'message': '缺少设备或任务编号'}, status=400)
+    if str(target).isdigit():
+        if not is_admin(request.user):
+            return JsonResponse({'status': 'error', 'message': '需要管理员权限'}, status=403)
+        with _processor_lock:
+            count = MonitorCamera.objects.filter(pk=int(target), is_deleted=False).update(
+                is_active=False, status='offline', online_since=None,
+            )
+            if not count:
+                return JsonResponse({'status': 'error', 'message': '设备不存在'}, status=404)
+            _stop_processor(int(target))
+    elif _owns_task(request, target):
+        with _processor_lock:
+            path = _task_path(target)
+            _stop_processor(target)
+            if path and resolve_video_path(path) not in _video_references():
+                safe_delete_uploaded_video(path)
+        request.session['video_tasks'] = [t for t in request.session['video_tasks'] if t != target]
+    else:
+        return JsonResponse({'status': 'error', 'message': '任务不存在'}, status=404)
+    return JsonResponse({'status': 'success'})
 
 @login_required
 def get_camera_settings(request, camera_id):
     try:
-        camera = MonitorCamera.objects.get(id=camera_id)
+        camera = MonitorCamera.objects.get(id=camera_id, is_deleted=False)
         return JsonResponse({
             'status': 'success',
-            'mode': camera.mode,
             'run_mode': camera.run_mode,
             'brightness': camera.brightness,
             'contrast': camera.contrast,
@@ -725,7 +601,7 @@ def get_camera_settings(request, camera_id):
 
 @login_required
 @admin_required
-@csrf_exempt
+@require_http_methods(["POST"])
 def update_camera_settings(request):
     if request.method == 'POST':
         try:
@@ -738,46 +614,37 @@ def update_camera_settings(request):
             target_fps = int(data.get('target_fps', 0))
             frame_skip = int(data.get('frame_skip', 0))
             roi_str = data.get('roi', '')
-            mode = data.get('mode') # New mode parameter
-            run_mode = data.get('run_mode') # Parallel Mode Switch
+            run_mode = data.get('run_mode')
+            roi_tuple = _roi(roi_str)
+            if run_mode and run_mode not in dict(MonitorCamera.RUN_MODE_CHOICES):
+                raise ValueError('运行策略无效')
             
             # Parking configuration
             parking_lot_id = data.get('parking_lot_id')
             role = data.get('role')
 
-            camera = MonitorCamera.objects.get(id=camera_id)
+            camera = MonitorCamera.objects.get(id=camera_id, is_deleted=False)
             camera.brightness = brightness
             camera.contrast = contrast
             camera.saturation = saturation
             camera.sharpness = sharpness
             camera.target_fps = target_fps
             camera.roi_area = roi_str
-            if mode:
-                camera.mode = mode
-            if run_mode:
-                camera.run_mode = run_mode
-            
-            # Update parking config
-            if parking_lot_id is not None:
-                if parking_lot_id == '':
-                    camera.parking_lot = None
-                else:
-                    camera.parking_lot_id = int(parking_lot_id)
-            
-            if role:
-                camera.role = role
-
+            # Update parking context before the next inference.
+            previous_context = (camera.parking_lot_id, camera.role)
+            options = _camera_options({
+                'parking_lot_id': camera.parking_lot_id if parking_lot_id is None else parking_lot_id,
+                'role': role or camera.role,
+                'run_mode': run_mode or camera.run_mode,
+            })
+            camera.parking_lot_id = options['parking_lot_id']
+            camera.role = options['role']
+            camera.run_mode = options['run_mode']
             camera.save()
+            if previous_context != (camera.parking_lot_id, camera.role):
+                _stop_processor(camera.pk)
             
-            # 解析 ROI
-            roi_tuple = None
-            if roi_str:
-                try:
-                    parts = [int(x.strip()) for x in roi_str.split(',')]
-                    if len(parts) == 4:
-                        roi_tuple = tuple(parts)
-                except:
-                    pass
+            roi_tuple = _roi(roi_str)
             
             # 实时更新运行中的 Processor
             if int(camera_id) in processors:
@@ -789,7 +656,6 @@ def update_camera_settings(request):
                     target_fps=target_fps,
                     frame_skip=frame_skip,
                     roi=roi_tuple,
-                    mode=mode,
                     run_mode=run_mode
                 )
                 
@@ -799,13 +665,15 @@ def update_camera_settings(request):
     return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
 
 @login_required
-@csrf_exempt
+@require_http_methods(["POST"])
 def update_task_settings(request):
     """更新上传视频任务的参数（不存库，只更新内存）"""
     if request.method == 'POST':
         try:
             data = json.loads(request.body)
             task_id = data.get('task_id')
+            if not _owns_task(request, task_id):
+                return JsonResponse({'status': 'error', 'message': '任务不存在'}, status=404)
             brightness = int(data.get('brightness', 0))
             contrast = int(data.get('contrast', 0))
             saturation = int(data.get('saturation', 0))
@@ -814,15 +682,7 @@ def update_task_settings(request):
             frame_skip = int(data.get('frame_skip', 0))
             roi_str = data.get('roi', '')
             
-            # 解析 ROI
-            roi_tuple = None
-            if roi_str:
-                try:
-                    parts = [int(x.strip()) for x in roi_str.split(',')]
-                    if len(parts) == 4:
-                        roi_tuple = tuple(parts)
-                except:
-                    pass
+            roi_tuple = _roi(roi_str)
             
             if task_id in processors:
                 processors[task_id].update_params(
@@ -844,7 +704,8 @@ def update_task_settings(request):
 @login_required
 def get_camera_snapshot(request, target_id):
     """获取指定监控源或任务的最新截图"""
-    # 尝试解析为整数 (camera_id)
+    if not target_id.isdigit() and not _owns_task(request, target_id):
+        return HttpResponse(status=404)
     processor = None
     
     # 1. 尝试作为 int (camera_id)
@@ -868,189 +729,83 @@ def get_camera_snapshot(request, target_id):
         
     return HttpResponse(buffer.tobytes(), content_type='image/jpeg')
 
+
+def _camera_options(data):
+    run_mode = data.get('run_mode') or 'analysis_first'
+    role = data.get('role') or 'monitor'
+    if run_mode not in dict(MonitorCamera.RUN_MODE_CHOICES) or role not in dict(MonitorCamera.ROLE_CHOICES):
+        raise ValueError('运行策略或停车场角色无效')
+    lot_id = data.get('parking_lot_id')
+    if lot_id and not ParkingLot.objects.filter(pk=lot_id).exists():
+        raise ValueError('停车场不存在')
+    return {'parking_lot_id': int(lot_id) if lot_id else None, 'role': role, 'run_mode': run_mode}
+
+
 @login_required
-@csrf_exempt
+@admin_required
+@require_http_methods(['POST'])
 def upload_test_video_api(request):
-    if request.method == 'POST' and request.FILES.get('video'):
-        try:
-            video_file = request.FILES['video']
-            mode = request.POST.get('mode', 'lpr') # Accept mode
-            run_mode = request.POST.get('run_mode', 'analysis_first') # Accept run_mode, default to analysis_first if not provided
-            parking_lot_id = request.POST.get('parking_lot_id') # New param
-            role = request.POST.get('role') # New param
-            
-            print(f"DEBUG: upload_test_video_api received mode={mode}, run_mode={run_mode}, filename={video_file.name}")
-            
-            # 保存视频文件
-            ext = os.path.splitext(video_file.name)[1]
-            if not ext:
-                ext = '.mp4'
-            filename = f"test_{uuid.uuid4().hex}{ext}"
-            dst_path = _get_video_spool_dir() / filename
-            with open(dst_path, 'wb') as f:
-                for chunk in video_file.chunks():
-                    f.write(chunk)
-            
-            # 强制使用正斜杠，兼容 Windows/OpenCV
-            abs_path = str(dst_path).replace('\\', '/')
-                
-            # 创建 MonitorCamera
-            camera_data = {
-                'name': f"测试-{video_file.name}",
-                'source_type': 'file',
-                'source_address': abs_path,
-                'is_active': True,
-                'mode': mode,
-                'run_mode': run_mode,
-                'is_temporary': True
-            }
-            
-            if parking_lot_id:
-                camera_data['parking_lot_id'] = int(parking_lot_id)
-            if role:
-                camera_data['role'] = role
-                
-            camera = MonitorCamera.objects.create(**camera_data)
-            
-            # 预热 Processor 以确保模式正确加载
-            if camera.id not in processors:
-                try:
-                    p = VideoProcessor(camera.source_address, camera_id=camera.id)
-                    p.set_mode(mode)
-                    # 确保参数也更新到 Processor 实例中
-                    p.update_params(run_mode=run_mode)
-                    processors[camera.id] = p
-                    logger.info(f"Initialized processor for uploaded video camera {camera.id} with mode {mode}, run_mode {run_mode}")
-                except Exception as e:
-                    logger.error(f"Failed to pre-init processor for camera {camera.id}: {e}")
-            
-            return JsonResponse({
-                'status': 'success',
-                'camera_id': camera.id,
-                'source': video_file.name
-            })
-            
-        except Exception as e:
-            logger.exception("Upload test video failed")
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-            
-    return JsonResponse({'status': 'error', 'message': 'Invalid request'}, status=400)
+    upload = request.FILES.get('video')
+    if upload is None:
+        return JsonResponse({'status': 'error', 'message': '请选择视频文件'}, status=400)
+    path = None
+    try:
+        options = _camera_options(request.POST)
+        path = _save_uploaded_video(upload, f'test_{uuid.uuid4().hex}')
+        camera = MonitorCamera.objects.create(
+            name=f'测试-{upload.name}'[:100], source_type='file', source_address=path.as_posix(),
+            is_temporary=True, **options,
+        )
+    except ValueError as exc:
+        return JsonResponse({'status': 'error', 'message': str(exc)}, status=400)
+    except Exception:
+        if path:
+            safe_delete_uploaded_video(path)
+        logger.exception('Failed to add test video source')
+        return JsonResponse({'status': 'error', 'message': '创建测试设备失败'}, status=500)
+    return JsonResponse({'status': 'success', 'camera_id': camera.pk, 'source': upload.name})
+
 
 @login_required
+@admin_required
+@require_http_methods(['POST'])
 def connect_manual_source(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            source = data.get('source')
-            mode = data.get('mode', 'lpr') # Accept mode
-            parking_lot_id = data.get('parking_lot_id') # New param
-            role = data.get('role') # New param
-            
-            print(f"DEBUG: connect_manual_source received mode={mode}, source={source}")
-            
-            if not source:
-                return JsonResponse({'status': 'error', 'message': '请输入有效的源地址'}, status=400)
-            
-            # 查找或创建专用的"手动输入设备"
-            # 如果指定了停车场，最好创建新设备，而不是复用"手动输入设备"
-            # 为了简单，我们每次都创建新设备，或者根据 source 地址判断
-            
-            if parking_lot_id:
-                 # 创建新的专用设备
+    try:
+        data = json.loads(request.body)
+        source = str(data.get('source') or '').strip()
+        options = _camera_options(data)
+        if not source or len(source) > 500:
+            raise ValueError('请输入有效的源地址')
+        if source.isdigit():
+            source_type, name = 'webcam', f'USB 摄像头 {source}'
+        elif source.lower().startswith(('rtsp://', 'rtsps://', 'http://', 'https://')):
+            source_type, name = 'rtsp', '网络视频源'
+        elif Path(source).is_absolute() and Path(source).is_file() and Path(source).suffix.lower() in VIDEO_SUFFIXES:
+            source_type, name = 'file', Path(source).name
+        else:
+            raise ValueError('请使用 USB 索引、网络流地址或服务器上的视频文件')
+        with _processor_lock:
+            camera = MonitorCamera.objects.filter(
+                source_type=source_type, source_address=source, is_deleted=False, **options,
+            ).order_by('pk').first()
+            if camera is None:
                 camera = MonitorCamera.objects.create(
-                    name=f"手动-{source[:10]}...",
-                    source_type='rtsp',
-                    source_address=source,
-                    is_active=True,
-                    mode=mode,
-                    parking_lot_id=int(parking_lot_id),
-                    role=role
+                    name=name[:100], source_type=source_type, source_address=source, **options,
                 )
-            else:
-                # 兼容旧逻辑
-                camera, created = MonitorCamera.objects.get_or_create(
-                    name="手动输入设备",
-                    defaults={
-                        'source_type': 'rtsp', # 默认类型，实际由Processor处理
-                        'source_address': source,
-                        'is_active': True,
-                        'mode': mode
-                    }
-                )
-                # 如果已存在，更新地址
-                if not created:
-                    camera.source_address = source
-                    camera.is_active = True
-                    camera.mode = mode
-                    camera.save()
-            
-            # 清除缓存，强制重新加载Processor
-            if camera.id in processors:
-                del processors[camera.id]
-                
-            return JsonResponse({'status': 'success', 'camera_id': camera.id})
-            
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-    
-    return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
+            elif not camera.is_active:
+                camera.is_active = True
+                camera.save(update_fields=['is_active'])
+        return JsonResponse({'status': 'success', 'camera_id': camera.pk})
+    except (ValueError, TypeError, OSError) as exc:
+        return JsonResponse({'status': 'error', 'message': str(exc)}, status=400)
+
 
 @login_required
+@require_GET
 def monitor_view(request):
-    """
-    实时监控页面 (通用入口)
-    根据 GET 参数 mode 决定模式，默认为 'lpr'
-    """
-    mode = request.GET.get('mode', 'lpr')
-    
-    # 停止所有临时任务 (Cleanup)
-    # 只清理临时上传任务（UUID字符串），保留持久化的监控源（整数ID）
-    for cam_id in list(processors.keys()):
-        if isinstance(cam_id, str) and not cam_id.isdigit():
-            _cleanup_task_resources(cam_id)
-    
-    # 根据模式设置标题和默认行为
-    titles = {
-        'lpr': '车辆识别监控',
-        'flow': '人流/车流统计监控',
-        'helmet': '头盔检测监控',
-        'parking': '车位管理监控'
-    }
-    
-    # 获取所有活跃摄像头
-    cameras = MonitorCamera.objects.filter(is_active=True)
-    
-    # 如果是 parking 模式，我们不需要强制切换摄像头的识别模式(lpr/flow/helmet)
-    # 因为 parking 模式依赖于底层的 lpr 或 flow。
-    # 但为了简单，如果用户没指定，我们可以默认设为 lpr，或者保持原样。
-    # 这里我们只针对 lpr/flow/helmet 三种基础模式进行强制切换。
-    if mode in ['lpr', 'flow', 'helmet']:
-        for camera in cameras:
-            if camera.mode != mode:
-                camera.mode = mode
-                camera.save()
-    
-    # [NEW] Prepare Parking Dashboard Data
-    parking_dashboard_data = []
-    if mode == 'parking':
-        lots = ParkingLot.objects.all()
-        for lot in lots:
-            entry_cams = MonitorCamera.objects.filter(parking_lot=lot, role='entry', is_active=True)
-            exit_cams = MonitorCamera.objects.filter(parking_lot=lot, role='exit', is_active=True)
-            monitor_cams = MonitorCamera.objects.filter(parking_lot=lot, role='monitor', is_active=True)
-            
-            parking_dashboard_data.append({
-                'lot': lot,
-                'entry_cams': entry_cams,
-                'exit_cams': exit_cams,
-                'monitor_cams': monitor_cams
-            })
-    
     return render(request, 'recognition/monitor.html', {
-        'cameras': cameras,
-        'page_mode': mode,
-        'page_title': titles.get(mode, '实时监控'),
-        'parking_dashboard_data': parking_dashboard_data
+        'cameras': MonitorCamera.objects.filter(is_active=True, is_deleted=False),
+        'page_title': '实时监控',
     })
 
 @login_required
@@ -1124,116 +879,46 @@ def available_sources_api(request):
         'usb_devices': usb
     })
 
+
 @login_required
-@csrf_exempt
+@admin_required
+@require_http_methods(['POST'])
 def quick_add_source_api(request):
-    """
-    一键接入：根据来源类型创建并启用设备，返回 camera_id。
-    入参：{type: 'usb'|'rtsp'|'file', value: 索引或URL或绝对路径, name?: 可选, mode?: 可选}
-    """
-    if request.method != 'POST':
-        return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
     try:
         data = json.loads(request.body)
-        src_type = data.get('type')
-        value = data.get('value')
-        name = data.get('name')
-        mode = data.get('mode') or 'lpr'
-        run_mode = data.get('run_mode') or 'play_first'
-        
-        if not src_type or value is None:
-            return JsonResponse({'status': 'error', 'message': '参数缺失'}, status=400)
-        
-        if src_type == 'usb':
-            idx = str(value)
-            camera = MonitorCamera.objects.create(
-                name=name or f'本机USB-{idx}',
-                source_type='webcam',
-                source_address=idx,
-                is_active=True,
-                mode=mode,
-                run_mode=run_mode
-            )
-        elif src_type == 'rtsp':
-            url = str(value)
-            camera = MonitorCamera.objects.create(
-                name=name or f'本机RTSP',
-                source_type='rtsp',
-                source_address=url,
-                is_active=True,
-                mode=mode,
-                run_mode=run_mode
-            )
-        elif src_type == 'file':
-            path = str(value).replace('\\', '/')
-            camera = MonitorCamera.objects.create(
-                name=name or os.path.basename(path),
-                source_type='file',
-                source_address=path,
-                is_active=True,
-                mode=mode,
-                run_mode=run_mode
-            )
-        else:
-            return JsonResponse({'status': 'error', 'message': '不支持的类型'}, status=400)
-        
-        if camera.id in processors:
-            del processors[camera.id]
-        
-        return JsonResponse({'status': 'success', 'camera_id': camera.id})
-    except Exception as e:
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
+        options = _camera_options(data)
+        value = str(data.get('value') if data.get('value') is not None else '').strip()
+        if data.get('type') != 'usb' or not value.isascii() or not value.isdigit() or int(value) > 99:
+            raise ValueError('请选择有效的 USB 摄像头')
+        with _processor_lock:
+            camera = MonitorCamera.objects.filter(
+                source_type='webcam', source_address=value, is_deleted=False,
+            ).order_by('-is_active', 'pk').first()
+            if camera is None:
+                camera = MonitorCamera.objects.create(
+                    name=str(data.get('name') or f'USB 摄像头 {value}')[:100],
+                    source_type='webcam', source_address=value, **options,
+                )
+            elif not camera.is_active:
+                camera.is_active = True
+                camera.save(update_fields=['is_active'])
+        return JsonResponse({'status': 'success', 'camera_id': camera.pk})
+    except (ValueError, TypeError) as exc:
+        return JsonResponse({'status': 'error', 'message': str(exc)}, status=400)
+
 
 @login_required
-def monitor_flow_view(request):
-    return redirect(reverse('monitor') + '?mode=flow')
+@require_GET
+def monitor_legacy_redirect(request):
+    return redirect('monitor')
+
 
 @login_required
-def monitor_helmet_view(request):
-    return redirect(reverse('monitor') + '?mode=helmet')
-
-@login_required
-def monitor_parking_view(request):
-    return redirect(reverse('monitor') + '?mode=parking')
-
-@login_required
+@require_GET
 def video_feed(request, camera_id):
-    return StreamingHttpResponse(get_camera_stream(camera_id),
-                               content_type='multipart/x-mixed-replace; boundary=frame')
-
-@login_required
-def get_latest_events(request):
-    # 获取最近10条识别记录
-    events = RecognitionEvent.objects.select_related('camera').order_by('-timestamp')[:10]
-    data = []
-    
-    # 获取未处理的告警
-    alarms = AlarmEvent.objects.filter(status='new').select_related('recognition_event').order_by('-created_at')[:5]
-    alarm_data = []
-    
-    for alarm in alarms:
-        alarm_data.append({
-            'id': alarm.id,
-            'message': alarm.message,
-            'plate': alarm.recognition_event.plate_number,
-            'time': alarm.created_at.strftime('%H:%M:%S')
-        })
-    
-    for event in events:
-        data.append({
-            'plate': event.plate_number,
-            'confidence': int(event.confidence * 100), # 转换为百分比
-            'color': event.car_color,
-            'color_conf': int(event.car_color_confidence * 100), # 转换为百分比
-            'static_duration': round(event.static_duration, 1),
-            'time': event.timestamp.strftime('%H:%M:%S'),
-            'camera': event.camera.name if event.camera else 'Unknown'
-        })
-        
-    return JsonResponse({
-        'events': data,
-        'alarms': alarm_data
-    })
+    camera = get_object_or_404(MonitorCamera, pk=camera_id, is_active=True, is_deleted=False)
+    return StreamingHttpResponse(get_camera_stream(camera),
+                                 content_type='multipart/x-mixed-replace; boundary=frame')
 
 @login_required
 @admin_required
@@ -1327,34 +1012,17 @@ def device_create(request):
 @login_required
 @admin_required
 def device_edit(request, pk):
-    device = get_object_or_404(MonitorCamera, pk=pk)
+    device = get_object_or_404(MonitorCamera, pk=pk, is_deleted=False)
     if request.method == 'POST':
         form = MonitorCameraForm(request.POST, instance=device)
         if form.is_valid():
             device = form.save()
-            
-            # 如果设备正在运行，需要更新参数或重启
-            if device.id in processors:
-                # 简单起见，如果修改了源地址或模式，可能需要重启
-                # 这里我们至少更新参数
-                processors[device.id].update_params(
-                    brightness=device.brightness,
-                    contrast=device.contrast,
-                    saturation=device.saturation,
-                    sharpness=device.sharpness,
-                    target_fps=device.target_fps,
-                    roi=None, # TODO: parse roi
-                    mode=device.mode
-                )
-                # 解析 ROI
-                if device.roi_area:
-                    try:
-                        parts = [int(x.strip()) for x in device.roi_area.split(',')]
-                        if len(parts) == 4:
-                            processors[device.id].update_params(roi=tuple(parts))
-                    except:
-                        pass
-                        
+            if (not device.is_active or
+                    {'source_address', 'source_type', 'parking_lot', 'role'} & set(form.changed_data)):
+                _stop_processor(device.pk)
+                MonitorCamera.objects.filter(pk=pk).update(status='offline', online_since=None)
+            elif processor := processors.get(device.pk):
+                _configure_camera(processor, device)
             messages.success(request, '设备信息更新成功')
             return redirect('device_list')
     else:
@@ -1367,665 +1035,37 @@ def device_delete(request, pk):
     device = get_object_or_404(MonitorCamera, pk=pk)
     if request.method == 'POST':
         # 如果正在运行，先停止
-        if device.id in processors:
-            processors[device.id].stop()
-            del processors[device.id]
+        _stop_processor(device.id)
         
         # Soft delete
         device.is_deleted = True
         device.deleted_at = timezone.now()
-        device.is_active = False # Deactivate
+        device.is_active = False
+        device.status = 'offline'
+        device.online_since = None
         device.save()
         
         messages.success(request, '设备已移入回收站')
         return redirect('device_list')
     return render(request, 'recognition/device_confirm_delete.html', {'device': device})
 
-@csrf_exempt
-@login_required
-def mark_helmet_violation(request, pk):
-    """
-    标记头盔检测记录为正确或错误
-    """
-    if request.method != 'POST':
-        return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
-        
-    try:
-        violation = HelmetViolation.objects.get(pk=pk)
-        data = json.loads(request.body)
-        is_correct = data.get('is_correct')
-        
-        if is_correct is None:
-            return JsonResponse({'status': 'error', 'message': 'Missing is_correct field'}, status=400)
-            
-        violation.is_correct = bool(is_correct)
-        violation.save()
-        
-        logger.info(f"User {request.user} marked HelmetViolation {pk} as {'Correct' if is_correct else 'Incorrect'}")
-        
-        return JsonResponse({'status': 'success'})
-        
-    except HelmetViolation.DoesNotExist:
-        return JsonResponse({'status': 'error', 'message': 'Record not found'}, status=404)
-    except Exception as e:
-        logger.error(f"Error marking helmet violation: {e}")
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-
-@csrf_exempt
-@login_required
-def mark_recognition_event(request, pk):
-    """
-    标记车牌识别记录为正确或错误
-    """
-    if request.method != 'POST':
-        return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
-        
-    try:
-        event = RecognitionEvent.objects.get(pk=pk)
-        data = json.loads(request.body)
-        is_correct = data.get('is_correct')
-        
-        if is_correct is None:
-            return JsonResponse({'status': 'error', 'message': 'Missing is_correct field'}, status=400)
-            
-        event.is_correct = bool(is_correct)
-        event.save()
-        
-        logger.info(f"User {request.user} marked RecognitionEvent {pk} as {'Correct' if is_correct else 'Incorrect'}")
-        
-        return JsonResponse({'status': 'success'})
-        
-    except RecognitionEvent.DoesNotExist:
-        return JsonResponse({'status': 'error', 'message': 'Record not found'}, status=404)
-    except Exception as e:
-        logger.error(f"Error marking recognition event: {e}")
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-
-@login_required
-def history_view(request):
-    events = RecognitionEvent.objects.select_related('camera').all()
-    cameras = MonitorCamera.objects.all()
-    
-    # 筛选参数
-    plate = request.GET.get('plate')
-    color = request.GET.get('color')
-    camera_id = request.GET.get('camera_id')
-    date_from = request.GET.get('date_from')
-    date_to = request.GET.get('date_to')
-    
-    conf_min = request.GET.get('conf_min')
-    conf_max = request.GET.get('conf_max')
-    static_min = request.GET.get('static_min')
-    static_max = request.GET.get('static_max')
-    
-    sort_by = request.GET.get('sort_by', 'timestamp')
-    order = request.GET.get('order', 'desc')
-    
-    # 过滤逻辑
-    if plate:
-        if '*' in plate:
-            # 支持通配符搜索，将 * 替换为 regex 的 .*
-            pattern = plate.replace('*', '.*')
-            events = events.filter(plate_number__iregex=pattern)
-        else:
-            events = events.filter(plate_number__icontains=plate)
-            
-    if color:
-        events = events.filter(car_color__icontains=color)
-        
-    if camera_id:
-        events = events.filter(camera_id=camera_id)
-        
-    if date_from:
-        events = events.filter(timestamp__date__gte=date_from)
-    if date_to:
-        events = events.filter(timestamp__date__lte=date_to)
-        
-    if conf_min:
-        try:
-            events = events.filter(confidence__gte=float(conf_min))
-        except ValueError:
-            pass
-    if conf_max:
-        try:
-            events = events.filter(confidence__lte=float(conf_max))
-        except ValueError:
-            pass
-            
-    if static_min:
-        try:
-            events = events.filter(static_duration__gte=float(static_min))
-        except ValueError:
-            pass
-    if static_max:
-        try:
-            events = events.filter(static_duration__lte=float(static_max))
-        except ValueError:
-            pass
-            
-    # 排序
-    allowed_sort_fields = {
-        'timestamp': 'timestamp',
-        'confidence': 'confidence',
-        'static_duration': 'static_duration'
-    }
-    
-    sort_field = allowed_sort_fields.get(sort_by, 'timestamp')
-    if order == 'desc':
-        sort_field = '-' + sort_field
-        
-    events = events.order_by(sort_field)
-        
-    # 分页
-    paginator = Paginator(events, 20)
-    page_number = request.GET.get('page')
-    page_obj = paginator.get_page(page_number)
-    
-    context = {
-        'page_obj': page_obj,
-        'cameras': cameras,
-        # 传递当前筛选状态
-        'plate': plate,
-        'color': color,
-        'camera_id': int(camera_id) if camera_id and camera_id.isdigit() else '',
-        'date_from': date_from,
-        'date_to': date_to,
-        'conf_min': conf_min,
-        'conf_max': conf_max,
-        'static_min': static_min,
-        'static_max': static_max,
-        'sort_by': sort_by,
-        'order': order
-    }
-    
-    return render(request, 'recognition/history.html', context)
-
-@login_required
-def helmet_history_view(request):
-    """
-    头盔检测历史记录视图
-    """
-    events = HelmetViolation.objects.select_related('camera').all()
-    cameras = MonitorCamera.objects.all()
-    
-    # 筛选参数
-    camera_id = request.GET.get('camera')
-    date_from = request.GET.get('date_from')
-    date_to = request.GET.get('date_to')
-    conf_min = request.GET.get('conf_min')
-    conf_max = request.GET.get('conf_max')
-    
-    if camera_id:
-        events = events.filter(camera_id=camera_id)
-    if date_from and date_from != 'None':
-        events = events.filter(timestamp__date__gte=date_from)
-    if date_to and date_to != 'None':
-        events = events.filter(timestamp__date__lte=date_to)
-    if conf_min and conf_min != 'None':
-        try:
-            events = events.filter(confidence__gte=float(conf_min))
-        except ValueError:
-            pass
-    if conf_max and conf_max != 'None':
-        try:
-            events = events.filter(confidence__lte=float(conf_max))
-        except ValueError:
-            pass
-        
-    # [优化] 自动清理过期的头盔检测记录 (保留最近7天)
-    # 这是一个简单的触发式清理，更好的做法是使用 Celery 或 Crontab
-    # 为了避免每次请求都触发，可以使用随机概率
-    import random
-    if random.random() < 0.1: # 10% 概率触发清理
-        try:
-            # 获取保留天数配置 (默认 30 天)
-            try:
-                days = int(SystemConfig.get('retention_days', default=30))
-            except (ValueError, TypeError):
-                days = 30
-            
-            cutoff_date = timezone.now() - datetime.timedelta(days=days)
-            # 先找到要删除的记录
-            old_records = HelmetViolation.objects.filter(timestamp__lt=cutoff_date)
-            # 删除关联的图片文件
-            for record in old_records:
-                if record.snapshot_path:
-                    try:
-                        file_path = os.path.join(settings.MEDIA_ROOT, record.snapshot_path)
-                        if os.path.exists(file_path):
-                            os.remove(file_path)
-                    except Exception:
-                        pass
-            # 批量删除数据库记录
-            deleted_count, _ = old_records.delete()
-            if deleted_count > 0:
-                print(f"Auto-cleaned {deleted_count} old helmet violation records.")
-        except Exception as e:
-            print(f"Auto-cleanup failed: {e}")
-
-    # 排序
-    events = events.order_by('-timestamp')
-    
-    # 分页
-    paginator = Paginator(events, 20)
-    page_number = request.GET.get('page')
-    page_obj = paginator.get_page(page_number)
-    
-    context = {
-        'page_obj': page_obj,
-        'cameras': cameras,
-        'camera_id': int(camera_id) if camera_id and camera_id.isdigit() else '',
-        'date_from': date_from,
-        'date_to': date_to,
-        'conf_min': conf_min,
-        'conf_max': conf_max,
-    }
-    
-    return render(request, 'recognition/helmet_history.html', context)
-
-@login_required
-def export_helmet_csv(request):
-    events = HelmetViolation.objects.select_related('camera').all()
-    
-    ids = request.GET.get('ids')
-    if ids:
-        id_list = ids.split(',')
-        events = events.filter(id__in=id_list)
-    else:
-        # Filters
-        camera_id = request.GET.get('camera')
-        date_from = request.GET.get('date_from')
-        date_to = request.GET.get('date_to')
-        conf_min = request.GET.get('conf_min')
-        conf_max = request.GET.get('conf_max')
-        
-        if camera_id:
-            events = events.filter(camera_id=camera_id)
-        if date_from and date_from != 'None':
-            events = events.filter(timestamp__date__gte=date_from)
-        if date_to and date_to != 'None':
-            events = events.filter(timestamp__date__lte=date_to)
-        if conf_min and conf_min != 'None':
-            try:
-                events = events.filter(confidence__gte=float(conf_min))
-            except ValueError:
-                pass
-        if conf_max and conf_max != 'None':
-            try:
-                events = events.filter(confidence__lte=float(conf_max))
-            except ValueError:
-                pass
-
-    response = HttpResponse(
-        content_type='text/csv',
-        headers={'Content-Disposition': f'attachment; filename="helmet_violations_{datetime.date.today()}.csv"'},
-    )
-    response.write(u'\ufeff'.encode('utf8'))
-    
-    writer = csv.writer(response)
-    writer.writerow(['时间', '来源设备', '违规类型', '置信度', '人工复核'])
-    
-    for event in events:
-        is_correct_str = "未复核"
-        if event.is_correct is True:
-            is_correct_str = "正确"
-        elif event.is_correct is False:
-            is_correct_str = "误报"
-            
-        writer.writerow([
-            event.timestamp.strftime('%Y-%m-%d %H:%M:%S'),
-            event.camera.name if event.camera else '未知设备',
-            '未戴头盔',
-            f"{event.confidence:.2f}",
-            is_correct_str
-        ])
-        
-    return response
 
 @login_required
 @admin_required
+@require_http_methods(['POST'])
 def clean_video_cache(request):
-    """
-    手动清理上传视频缓存
-    """
-    try:
-        # 1. Stop all task processors
-        count = 0
-        for key in list(processors.keys()):
-            if isinstance(key, str) and not key.isdigit():
-                _cleanup_task_resources(key)
-                count += 1
-        
-        # 2. Clean spool directory
-        spool_dir = _get_video_spool_dir()
-        deleted_files = 0
-        if spool_dir.exists():
-            for f in spool_dir.glob("*.mp4"):
-                try:
-                    # 检查是否被占用? Windows下如果被占用会报错
-                    # 简单尝试删除
-                    f.unlink()
-                    deleted_files += 1
-                except Exception:
-                    pass
-                    
-        messages.success(request, f"清理完成: 停止了 {count} 个任务, 删除了 {deleted_files} 个文件")
-    except Exception as e:
-        messages.error(request, f"清理失败: {str(e)}")
+    deleted = 0
+    cutoff = time.time() - 24 * 60 * 60
+    with _processor_lock:
+        protected = _video_references()
+        for path in get_video_spool_dir(create=False).glob('*'):
+            try:
+                if path.stat().st_mtime < cutoff and resolve_video_path(path) not in protected:
+                    deleted += safe_delete_uploaded_video(path)
+            except OSError:
+                logger.warning('Skipped inaccessible video cache entry: %s', path.name)
+    messages.success(request, f'清除了 {deleted} 个超过 24 小时且未被引用的视频文件')
     return redirect('system_maintenance')
-
-@login_required
-def download_helmet_photos(request):
-    import zipfile
-    import io
-    
-    events = HelmetViolation.objects.select_related('camera').all()
-    
-    ids = request.GET.get('ids')
-    if ids:
-        id_list = ids.split(',')
-        events = events.filter(id__in=id_list)
-    else:
-        # Filters (same as above, limited to 500)
-        camera_id = request.GET.get('camera')
-        date_from = request.GET.get('date_from')
-        date_to = request.GET.get('date_to')
-        conf_min = request.GET.get('conf_min')
-        conf_max = request.GET.get('conf_max')
-        
-        if camera_id:
-            events = events.filter(camera_id=camera_id)
-        if date_from and date_from != 'None':
-            events = events.filter(timestamp__date__gte=date_from)
-        if date_to and date_to != 'None':
-            events = events.filter(timestamp__date__lte=date_to)
-        if conf_min and conf_min != 'None':
-            try:
-                events = events.filter(confidence__gte=float(conf_min))
-            except ValueError:
-                pass
-        if conf_max and conf_max != 'None':
-            try:
-                events = events.filter(confidence__lte=float(conf_max))
-            except ValueError:
-                pass
-        events = events[:500]
-
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for event in events:
-            if not event.snapshot_path:
-                continue
-            
-            file_path = os.path.join(settings.MEDIA_ROOT, event.snapshot_path)
-            if not os.path.exists(file_path):
-                continue
-                
-            time_str = event.timestamp.strftime('%Y%m%d%H%M%S')
-            cam_name = event.camera.name if event.camera else "Unknown"
-            
-            def clean(s): return re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', '', str(s))
-            
-            new_name = f"{time_str}_{clean(cam_name)}_no_helmet.jpg"
-            zf.write(file_path, new_name)
-            
-    buffer.seek(0)
-    response = HttpResponse(buffer, content_type='application/zip')
-    response['Content-Disposition'] = f'attachment; filename="helmet_snapshots_{datetime.date.today()}.zip"'
-    return response
-
-@login_required
-@admin_required
-@csrf_exempt
-def delete_batch_helmet_events(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            ids = data.get('ids', [])
-            if not ids:
-                return JsonResponse({'status': 'error', 'message': 'No IDs provided'})
-            
-            events = HelmetViolation.objects.filter(id__in=ids)
-            count = 0
-            for event in events:
-                if event.snapshot_path:
-                    path = os.path.join(settings.MEDIA_ROOT, event.snapshot_path)
-                    if os.path.exists(path):
-                        try:
-                            os.remove(path)
-                        except Exception:
-                            pass
-                count += 1
-            
-            events.delete()
-            return JsonResponse({'status': 'success', 'count': count})
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-    return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
-
-@login_required
-@csrf_exempt
-def batch_rerecognize_helmet_events(request):
-    """
-    批量重识别头盔记录
-    """
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            ids = data.get('ids', [])
-            if not ids:
-                return JsonResponse({'status': 'error', 'message': 'No IDs provided'})
-
-            events = HelmetViolation.objects.filter(id__in=ids)
-            success_count = 0
-            
-            import cv2
-            import numpy as np
-            from recognition.core.video_processor import VideoProcessor
-            
-            # 实例化处理器并初始化头盔检测器
-            processor = VideoProcessor(camera_id='temp', source_address='temp')
-            # 强制设置模式为 helmet 以触发 _init_helmet_detector
-            processor.mode = 'helmet' 
-            processor._init_helmet_detector()
-            
-            if not processor.helmet_ready:
-                 return JsonResponse({'status': 'error', 'message': 'Helmet detector failed to initialize'})
-
-            for event in events:
-                if not event.snapshot_path:
-                    continue
-                    
-                path = os.path.join(settings.MEDIA_ROOT, event.snapshot_path)
-                if not os.path.exists(path):
-                    continue
-                    
-                try:
-                    # 读取图片
-                    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if img is None:
-                        continue
-                        
-                    # 调用头盔检测
-                    # 改为直接调用底层头盔检测，跳过"人+车"的严格绑定逻辑，适应局部抓拍图
-                    results = processor.helmet_detector._detect_with_helmet(img)
-                    print(f"DEBUG: Rerecognize event {event.id}, results: {len(results)}")
-                    
-                    if results:
-                        # 取置信度最高的检测结果
-                        # _detect_with_helmet 返回的是 [{'bbox':..., 'conf':..., 'status':...}]
-                        best_res = max(results, key=lambda x: x['conf'])
-                        print(f"DEBUG: Best result: {best_res['status']} {best_res['conf']}")
-                        
-                        # Draw the new detection on the image (Re-generate record visualization)
-                        # Only draw the best result to avoid clutter
-                        box = best_res['bbox']
-                        conf = best_res['conf']
-                        status = best_res['status']
-                        
-                        # Determine color
-                        color = (0, 0, 255) # Red (BGR) for no_helmet
-                        label = f"No Helmet {conf:.2f}"
-                        if status == 'wearing_helmet':
-                            color = (0, 255, 0) # Green for wearing
-                            label = f"Helmet {conf:.2f}"
-                            
-                        # Draw box
-                        cv2.rectangle(img, (box[0], box[1]), (box[2], box[3]), color, 2)
-                        # Draw label background
-                        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-                        cv2.rectangle(img, (box[0], box[1] - 20), (box[0] + tw, box[1]), color, -1)
-                        # Draw label text
-                        cv2.putText(img, label, (box[0], box[1] - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                        
-                        # Overwrite the snapshot file
-                        # Use cv2.imencode + tobytes to handle special characters in path if needed, 
-                        # but here we use the path directly if it worked for reading. 
-                        # Wait, reading used numpy fromfile. Writing should too.
-                        is_success, buffer = cv2.imencode(".jpg", img)
-                        if is_success:
-                            buffer.tofile(path)
-                        
-                        if status == 'no_helmet':
-                            # 依然是未戴头盔，更新置信度
-                            event.confidence = conf
-                            event.save()
-                        elif status == 'wearing_helmet':
-                            # 检测到戴头盔了 -> 说明原记录是误报
-                            # 自动标记为"误报" (is_correct=False)
-                            event.is_correct = False
-                            # 更新置信度
-                            event.confidence = conf
-                            event.save()
-                        else:
-                            # Unknown status
-                            pass
-                    else:
-                        print(f"DEBUG: No results found for event {event.id}")
-                        # 如果什么都没检测到（可能图片截取问题或模型漏检），暂时不更新
-                        pass
-                    
-                    # 只要处理流程走通，无论结果如何都计数，给用户反馈“已处理”
-                    success_count += 1
-                        
-                except Exception as e:
-                    print(f"Helmet re-recognize error for {event.id}: {e}")
-                    continue
-
-            return JsonResponse({'status': 'success', 'count': success_count})
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-    return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
-
-@csrf_exempt
-def handle_browser_extension_request(request):
-    """
-    静默处理浏览器插件（如作业帮）发出的无关请求，避免后台报 404 警告。
-    """
-    return JsonResponse({'status': 'ok'}, status=200)
-
-@login_required
-def export_history_csv(request):
-    events = RecognitionEvent.objects.select_related('camera').all()
-    
-    # 优先检查 IDs 参数
-    ids = request.GET.get('ids')
-    if ids:
-        id_list = ids.split(',')
-        events = events.filter(id__in=id_list)
-    else:
-        # 复用筛选逻辑
-        plate = request.GET.get('plate')
-        color = request.GET.get('color')
-        camera_id = request.GET.get('camera_id')
-        date_from = request.GET.get('date_from')
-        date_to = request.GET.get('date_to')
-        
-        conf_min = request.GET.get('conf_min')
-        conf_max = request.GET.get('conf_max')
-        static_min = request.GET.get('static_min')
-        static_max = request.GET.get('static_max')
-        
-        sort_by = request.GET.get('sort_by', 'timestamp')
-        order = request.GET.get('order', 'desc')
-        
-        if plate:
-            if '*' in plate:
-                pattern = plate.replace('*', '.*')
-                events = events.filter(plate_number__iregex=pattern)
-            else:
-                events = events.filter(plate_number__icontains=plate)
-                
-        if color:
-            events = events.filter(car_color__icontains=color)
-            
-        if camera_id:
-            events = events.filter(camera_id=camera_id)
-            
-        if date_from:
-            events = events.filter(timestamp__date__gte=date_from)
-        if date_to:
-            events = events.filter(timestamp__date__lte=date_to)
-            
-        if conf_min:
-            try:
-                events = events.filter(confidence__gte=float(conf_min))
-            except ValueError:
-                pass
-        if conf_max:
-            try:
-                events = events.filter(confidence__lte=float(conf_max))
-            except ValueError:
-                pass
-                
-        if static_min:
-            try:
-                events = events.filter(static_duration__gte=float(static_min))
-            except ValueError:
-                pass
-        if static_max:
-            try:
-                events = events.filter(static_duration__lte=float(static_max))
-            except ValueError:
-                pass
-                
-        # 排序
-        allowed_sort_fields = {
-            'timestamp': 'timestamp',
-            'confidence': 'confidence',
-            'static_duration': 'static_duration'
-        }
-        
-        sort_field = allowed_sort_fields.get(sort_by, 'timestamp')
-        if order == 'desc':
-            sort_field = '-' + sort_field
-            
-        events = events.order_by(sort_field)
-        
-    response = HttpResponse(
-        content_type='text/csv',
-        headers={'Content-Disposition': f'attachment; filename="recognition_history_{datetime.date.today()}.csv"'},
-    )
-    
-    # 添加BOM以支持Excel中文显示
-    response.write(u'\ufeff'.encode('utf8'))
-    
-    writer = csv.writer(response)
-    writer.writerow(['识别时间', '车牌号', '车辆颜色', '置信度', '静止时长(秒)', '来源设备', '照片文件名'])
-    
-    for event in events:
-        snapshot_name = os.path.basename(event.snapshot_path) if event.snapshot_path else ''
-        writer.writerow([
-            event.timestamp.strftime('%Y-%m-%d %H:%M:%S'),
-            event.plate_number,
-            event.car_color,
-            event.confidence,
-            event.static_duration,
-            event.camera.name if event.camera else 'Unknown',
-            snapshot_name
-        ])
-        
-    return response
 
 @login_required
 @admin_required
@@ -2204,8 +1244,9 @@ def manage_parking_lots(request):
             data = json.loads(request.body)
             name = data.get('name')
             total_capacity = int(data.get('total_capacity', 100))
-            
-            if not name:
+            if total_capacity < 1:
+                return JsonResponse({'status': 'error', 'message': '车位总数至少为 1'}, status=400)
+            if not str(name or '').strip():
                 return JsonResponse({'status': 'error', 'message': '名称不能为空'})
                 
             lot = ParkingLot.objects.create(name=name, total_capacity=total_capacity)
@@ -2237,6 +1278,8 @@ def manage_parking_lot_detail(request, pk):
                 # 允许手动修正当前计数
                 lot.current_count = int(data['current_count'])
                 
+            if lot.total_capacity < 1 or not 0 <= lot.current_count <= lot.total_capacity:
+                return JsonResponse({'status': 'error', 'message': '已占用车位须在 0 和车位总数之间'}, status=400)
             lot.save()
             return JsonResponse({'status': 'success', 'message': '更新成功'})
         except Exception as e:
@@ -2247,286 +1290,15 @@ def manage_parking_lot_detail(request, pk):
         return JsonResponse({'status': 'success', 'message': '删除成功'})
 
 @login_required
-def download_photos_zip(request):
-    """批量下载照片 (ZIP)"""
-    import zipfile
-    import io
-    
-    events = RecognitionEvent.objects.select_related('camera').all()
-    
-    ids = request.GET.get('ids')
-    if ids:
-        id_list = ids.split(',')
-        events = events.filter(id__in=id_list)
-    else:
-        # 复用筛选逻辑 (如果没有 IDs，则使用当前筛选条件)
-        # ... (略去重复筛选代码，为简化起见，如果没有 IDs，只允许导出前 100 条或报错？)
-        # 考虑到性能，如果未选择 ID，则应用当前 URL 参数过滤
-        plate = request.GET.get('plate')
-        color = request.GET.get('color')
-        # ... 简单实现几个主要过滤
-        if plate:
-            if '*' in plate:
-                events = events.filter(plate_number__iregex=plate.replace('*', '.*'))
-            else:
-                events = events.filter(plate_number__icontains=plate)
-        if color:
-            events = events.filter(car_color__icontains=color)
-            
-        # 限制数量，防止服务器炸裂
-        events = events[:500] 
-
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for event in events:
-            if not event.snapshot_path:
-                continue
-                
-            file_path = os.path.join(settings.MEDIA_ROOT, event.snapshot_path)
-            if not os.path.exists(file_path):
-                continue
-                
-            # 重命名文件: 时间_车牌_颜色_位置_告警类型.jpg
-            # 告警类型需要推断 (DB 没有存 alarm_type 字段? 之前 VideoProcessor 存 snapshot 时用了 alarm_type，但 event 里没存)
-            # 我们根据 static_duration 和是否在 AlarmEvent 里来推断？
-            # 或者简单点，如果有 static_duration > 0 就是静止超时，否则正常？
-            # 更好的方式：利用文件名如果已经符合规则。如果旧文件不符合，我们尝试重命名。
-            
-            # 推断告警类型
-            alarm_type_str = "正常记录"
-            if event.static_duration > 0:
-                alarm_type_str = "静止超时"
-            # 检查是否有对应的 AlarmEvent
-            if AlarmEvent.objects.filter(recognition_event=event).exists():
-                # 简单粗暴，如果有告警记录，就标为告警（可能是重点车牌或静止）
-                # 进一步查询
-                alarm = AlarmEvent.objects.filter(recognition_event=event).first()
-                if alarm and alarm.rule:
-                    alarm_type_str = alarm.rule.get_rule_type_display()
-            
-            time_str = event.timestamp.strftime('%Y%m%d%H%M%S')
-            cam_name = event.camera.name if event.camera else "Unknown"
-            
-            # 清理文件名
-            def clean(s): return re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', '', str(s))
-            
-            new_name = f"{time_str}_{clean(event.plate_number)}_{clean(event.car_color)}_{clean(cam_name)}_{clean(alarm_type_str)}.jpg"
-            
-            zf.write(file_path, new_name)
-            
-    buffer.seek(0)
-    response = HttpResponse(buffer, content_type='application/zip')
-    response['Content-Disposition'] = f'attachment; filename="snapshots_{datetime.date.today()}.zip"'
-    return response
-
-@login_required
-@admin_required
-@csrf_exempt
-def delete_batch_events(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            ids = data.get('ids', [])
-            if not ids:
-                return JsonResponse({'status': 'error', 'message': 'No IDs provided'})
-                
-            # 删除记录 (Django 会级联删除 AlarmEvent)
-            # 但我们需要手动删除图片文件
-            events = RecognitionEvent.objects.filter(id__in=ids)
-            count = 0
-            for event in events:
-                if event.snapshot_path:
-                    path = os.path.join(settings.MEDIA_ROOT, event.snapshot_path)
-                    if os.path.exists(path):
-                        try:
-                            os.remove(path)
-                        except Exception:
-                            pass
-                count += 1
-            
-            events.delete()
-            return JsonResponse({'status': 'success', 'count': count})
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-    return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
-
-@login_required
-@csrf_exempt
-def batch_rerecognize_events(request):
-    """
-    批量重识别
-    """
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            ids = data.get('ids', [])
-            if not ids:
-                return JsonResponse({'status': 'error', 'message': 'No IDs provided'})
-
-            events = RecognitionEvent.objects.filter(id__in=ids)
-            success_count = 0
-            
-            # 导入识别核心
-            import cv2
-            import numpy as np
-            from recognition.core.video_processor import VideoProcessor
-            
-            # 实例化处理器 (仅用于调用识别方法，不开启摄像头)
-            processor = VideoProcessor(camera_id='temp', source_address='temp')
-            
-            for event in events:
-                if not event.snapshot_path:
-                    continue
-                    
-                path = os.path.join(settings.MEDIA_ROOT, event.snapshot_path)
-                if not os.path.exists(path):
-                    continue
-                    
-                # 读取图片
-                # 注意：cv2.imread 不支持中文路径，需用 np.fromfile
-                try:
-                    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if img is None:
-                        continue
-                        
-                    # 调用识别
-                    # 使用 detect_and_draw 进行全流程检测（定位+识别）
-                    try:
-                        _, detections = processor.detect_and_draw(img)
-                    except Exception as e:
-                        print(f"Detect error for {event.id}: {e}")
-                        continue
-                    
-                    if detections:
-                        # 取置信度最高的一个
-                        # 注意：detect_and_draw 返回的字段是 'score' 而不是 'confidence'
-                        best_res = max(detections, key=lambda x: x['score'])
-                        
-                        # 更新字段
-                        event.plate_number = best_res['plate']
-                        event.confidence = best_res['score']
-                        event.plate_color = best_res.get('plate_color', 'Unknown')
-                        event.car_color = best_res.get('color', 'Unknown')
-                        
-                        event.save()
-                        success_count += 1
-                        
-                except Exception as e:
-                    print(f"Re-recognize error for {event.id}: {e}")
-                    continue
-
-            return JsonResponse({'status': 'success', 'count': success_count})
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-    return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
-
-@login_required
-def alarm_history_view(request):
-    alarms = AlarmEvent.objects.select_related('rule', 'recognition_event', 'recognition_event__camera').all()
-    
-    # 筛选
-    plate = request.GET.get('plate')
-    rule_type = request.GET.get('rule_type')
-    status = request.GET.get('status')
-    date_from = request.GET.get('date_from')
-    date_to = request.GET.get('date_to')
-    
-    if plate:
-        alarms = alarms.filter(recognition_event__plate_number__icontains=plate)
-    if rule_type:
-        alarms = alarms.filter(rule__rule_type=rule_type)
-    if status:
-        alarms = alarms.filter(status=status)
-    if date_from:
-        alarms = alarms.filter(created_at__date__gte=date_from)
-    if date_to:
-        alarms = alarms.filter(created_at__date__lte=date_to)
-        
-    # 分页
-    paginator = Paginator(alarms, 20)
-    page_number = request.GET.get('page')
-    page_obj = paginator.get_page(page_number)
-    
-    return render(request, 'recognition/alarm_history.html', {
-        'page_obj': page_obj,
-        'plate': plate,
-        'rule_type': rule_type,
-        'status': status,
-        'date_from': date_from,
-        'date_to': date_to
-    })
-
-@login_required
-def export_alarm_csv(request):
-    alarms = AlarmEvent.objects.select_related('rule', 'recognition_event', 'recognition_event__camera').all()
-    
-    # 复用筛选逻辑
-    plate = request.GET.get('plate')
-    rule_type = request.GET.get('rule_type')
-    status = request.GET.get('status')
-    date_from = request.GET.get('date_from')
-    date_to = request.GET.get('date_to')
-    
-    if plate:
-        alarms = alarms.filter(recognition_event__plate_number__icontains=plate)
-    if rule_type:
-        alarms = alarms.filter(rule__rule_type=rule_type)
-    if status:
-        alarms = alarms.filter(status=status)
-    if date_from:
-        alarms = alarms.filter(created_at__date__gte=date_from)
-    if date_to:
-        alarms = alarms.filter(created_at__date__lte=date_to)
-        
-    response = HttpResponse(
-        content_type='text/csv',
-        headers={'Content-Disposition': f'attachment; filename="alarm_history_{datetime.date.today()}.csv"'},
-    )
-    
-    # 添加BOM以支持Excel中文显示
-    response.write(u'\ufeff'.encode('utf8'))
-    
-    writer = csv.writer(response)
-    writer.writerow(['告警时间', '车牌号', '告警类型', '告警消息', '触发位置', '处理状态'])
-    
-    for alarm in alarms:
-        rtype = alarm.rule.get_rule_type_display() if alarm.rule else '未知'
-        cam_name = alarm.recognition_event.camera.name if (alarm.recognition_event and alarm.recognition_event.camera) else '未知'
-        writer.writerow([
-            alarm.created_at.strftime('%Y-%m-%d %H:%M:%S'),
-            alarm.recognition_event.plate_number,
-            rtype,
-            alarm.message,
-            cam_name,
-            alarm.get_status_display()
-        ])
-        
-    return response
-
-@login_required
-@csrf_exempt
-def mark_alarm_processed(request, pk):
-    if request.method == 'POST':
-        try:
-            alarm = AlarmEvent.objects.get(pk=pk)
-            alarm.status = 'processed'
-            alarm.processed_at = timezone.now()
-            alarm.save()
-            return JsonResponse({'status': 'success'})
-        except AlarmEvent.DoesNotExist:
-             return JsonResponse({'status': 'error', 'message': 'Alarm not found'}, status=404)
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-    return JsonResponse({'status': 'error', 'message': 'Method not allowed'}, status=405)
-
-@login_required
-@csrf_exempt
+@require_http_methods(['POST'])
 def suppress_alarm_api(request):
     if request.method == 'POST':
         try:
             data = json.loads(request.body)
             plate = data.get('plate')
-            duration = int(data.get('duration', 10)) # minutes
+            duration = int(data.get('duration', 10))
+            if not 1 <= duration <= 120:
+                return JsonResponse({'status': 'error', 'message': '静默时间须在 1–120 分钟内'}, status=400)
             
             if not plate:
                 return JsonResponse({'status': 'error', 'message': 'Missing plate'}, status=400)
@@ -2688,7 +1460,7 @@ def rule_import(request):
 
 @login_required
 @admin_required
-@csrf_exempt
+@require_http_methods(['POST'])
 def rule_delete_batch(request):
     if request.method == 'POST':
         try:
@@ -2710,7 +1482,7 @@ def rule_delete_batch(request):
 
 @login_required
 @admin_required
-@csrf_exempt
+@require_http_methods(['POST'])
 def batch_operate_devices(request):
     if request.method == 'POST':
         try:
@@ -2726,11 +1498,9 @@ def batch_operate_devices(request):
             if action == 'delete':
                 # Soft delete
                 for device in devices:
-                    if device.id in processors:
-                        processors[device.id].stop()
-                        del processors[device.id]
+                    _stop_processor(device.pk)
                 
-                devices.update(is_deleted=True, deleted_at=timezone.now(), is_active=False)
+                devices.update(is_deleted=True, deleted_at=timezone.now(), is_active=False, status='offline', online_since=None)
                 messages.success(request, f"成功将 {len(ids)} 个设备移入回收站")
                 
             elif action == 'restore':
@@ -2739,14 +1509,13 @@ def batch_operate_devices(request):
                 
             elif action == 'permanent_delete':
                 count = 0
-                for device in devices:
-                    # Clean up files
-                    if device.source_type == 'file':
-                        _safe_delete_uploaded_video(device.source_address)
-                    
-                    # Clean up related events (Cascaded usually, but good to be explicit if needed)
-                    # Django CASCADE handles RecognitionEvent, AlarmEvent etc.
-                    device.delete()
+                for device in devices.filter(is_deleted=True):
+                    with _processor_lock:
+                        _stop_processor(device.pk)
+                        path = device.source_address if device.source_type == 'file' else None
+                        device.delete()
+                        if path and resolve_video_path(path) not in _video_references():
+                            safe_delete_uploaded_video(path)
                     count += 1
                 messages.success(request, f"永久删除 {count} 个设备")
                 

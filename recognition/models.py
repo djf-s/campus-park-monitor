@@ -22,14 +22,6 @@ class MonitorCamera(models.Model):
     # ROI 区域 (格式: x,y,w,h，以逗号分隔，空表示全屏)
     roi_area = models.CharField(max_length=50, blank=True, null=True, verbose_name="ROI区域", help_text="格式: x,y,w,h (例如: 100,100,640,480)")
     
-    MODE_CHOICES = (
-        ('lpr', '车牌识别'),
-        ('flow', '流量统计'),
-        ('helmet', '头盔检测'),
-        ('parking', '车位管理'),
-    )
-    mode = models.CharField(max_length=10, choices=MODE_CHOICES, default='lpr', verbose_name="识别模式")
-    
     RUN_MODE_CHOICES = (
         ('analysis_first', '分析优先 (Analysis First)'),
         ('play_first', '播放优先 (Playback First)'),

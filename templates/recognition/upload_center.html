@@ -28,7 +28,7 @@
         </ul>
     </div>
     
-    <div class="card-body p-4 bg-light">
+    <div class="card-body p-3 p-md-4 bg-light">
         <div class="tab-content" id="uploadTabsContent">
             <!-- 图片检测 -->
             <div class="tab-pane fade show active" id="image" role="tabpanel" aria-labelledby="image-tab">
@@ -51,21 +51,37 @@
                                     </button>
                                 </form>
                                 
-                                {% if results %}
-                                <div class="mt-4 pt-4 border-top">
+                                {% if processed_image or results %}
+                                <div class="mt-4 pt-4 border-top" id="imageResults">
                                     <h6 class="fw-bold mb-3"><i class="bi bi-card-checklist me-2"></i>识别结果</h6>
+                                    {% if people_count|default_if_none:"" != "" or vehicle_count|default_if_none:"" != "" %}
+                                    <dl class="d-flex flex-wrap gap-3 small mb-2">
+                                        {% if people_count|default_if_none:"" != "" %}
+                                        <div><dt>画面内行人</dt><dd class="mb-0">{{ people_count }}</dd></div>
+                                        {% endif %}
+                                        {% if vehicle_count|default_if_none:"" != "" %}
+                                        <div><dt>画面内车辆</dt><dd class="mb-0">{{ vehicle_count }}</dd></div>
+                                        {% endif %}
+                                    </dl>
+                                    {% endif %}
                                     <ul class="list-group list-group-flush">
                                         {% for res in results %}
                                         <li class="list-group-item bg-light border-0 px-0 py-2">
-                                            <div class="d-flex justify-content-between align-items-center">
-                                                <span class="badge bg-primary fs-6">{{ res.plate }}</span>
-                                                <span class="text-muted small">颜色: {{ res.color }}</span>
+                                            <div class="d-flex align-items-center flex-wrap gap-2">
+                                                <span class="badge bg-secondary">
+                                                    {% if res.kind == "helmet" %}头盔{% elif res.kind == "flow" %}流量{% elif res.kind == "plate" or res.plate %}车牌{% else %}事件{% endif %}
+                                                </span>
+                                                <strong class="text-break">{{ res.label|default:"—" }}</strong>
+                                                {% if res.kind and res.confidence|default_if_none:"" != "" %}
+                                                <small class="text-muted">置信度 {% widthratio res.confidence 1 100 %}%</small>
+                                                {% endif %}
                                             </div>
+                                            {% if res.color and res.kind != "helmet" and res.kind != "flow" %}
+                                            <div class="text-muted small mt-1">车身颜色 {{ res.color }}</div>
+                                            {% endif %}
                                         </li>
                                         {% empty %}
-                                        <li class="list-group-item bg-light border-0 px-0 text-muted small">
-                                            <i class="bi bi-exclamation-circle me-1"></i> 未检测到车牌
-                                        </li>
+                                        <li class="list-group-item bg-light border-0 px-0 text-muted small">暂无识别结果</li>
                                         {% endfor %}
                                     </ul>
                                 </div>
@@ -81,7 +97,7 @@
                             </div>
                             <div class="card-body p-0 bg-dark d-flex align-items-center justify-content-center position-relative" style="min-height: 500px; border-radius: 0 0 0.375rem 0.375rem;">
                                 {% if processed_image %}
-                                    <img src="data:image/jpeg;base64,{{ processed_image }}" class="img-fluid" style="max-height: 600px; max-width: 100%;">
+                                    <img src="data:image/jpeg;base64,{{ processed_image }}" class="img-fluid" alt="图片检测结果" style="max-height: 600px; max-width: 100%;">
                                 {% else %}
                                     <div class="text-center text-muted opacity-50">
                                         <i class="bi bi-image" style="font-size: 4rem;"></i>
@@ -110,13 +126,6 @@
                                         <input class="form-control" type="file" id="videoFile" name="video" accept=".mp4,.avi,.mov" required>
                                         <div class="form-text">支持 MP4, AVI, MOV 格式</div>
                                     </div>
-                                    <div class="mb-4">
-                                        <label for="videoMode" class="form-label text-muted small text-uppercase fw-bold">分析模式</label>
-                                        <select class="form-select" id="videoMode" name="mode">
-                                            <option value="lpr">车辆识别 (车牌/颜色)</option>
-                                            <option value="flow">流量统计 (人流/车流)</option>
-                                        </select>
-                                    </div>
                                     <button type="submit" class="btn btn-primary w-100 py-2">
                                         <i class="bi bi-play-circle me-2"></i>开始分析
                                     </button>
@@ -125,7 +134,7 @@
                                 <div class="alert alert-info bg-light border-0 mt-4 mb-0">
                                     <div class="d-flex">
                                         <i class="bi bi-info-circle-fill me-2 mt-1 text-info"></i>
-                                        <small class="text-muted">上传后系统将自动播放视频并进行实时识别演示。大文件可能需要较长处理时间。</small>
+                                        <small class="text-muted">上传后系统将自动完成车牌、头盔、车流与人流等园区全场景分析。大文件可能需要较长处理时间。</small>
                                     </div>
                                 </div>
                             </div>
@@ -144,18 +153,18 @@
                             </div>
                             <div class="card-body p-0 bg-black position-relative" style="min-height: 450px; display: flex; align-items: center; justify-content: center; flex-direction: column;">
                                 {% if video_task_id %}
-                                    <img id="videoStream" src="{% url 'video_feed_task' video_task_id %}?mode={{ mode|default:'lpr' }}" style="max-width: 100%; max-height: 550px;">
+                                    <img id="videoStream" src="{% url 'video_feed_task' video_task_id %}" alt="视频检测画面" style="max-width: 100%; max-height: 550px;">
                                     
                                     <!-- Video Controls -->
                                     <div class="w-100 bg-dark bg-opacity-75 p-2 text-white position-absolute bottom-0 start-0">
-                                        <div class="d-flex align-items-center mb-1">
+                                        <div class="d-flex align-items-center flex-wrap gap-2 mb-1">
                                             <div class="form-check form-switch me-3 mb-0">
                                                 <input class="form-check-input" type="checkbox" id="overlayToggle" checked>
                                                 <label class="form-check-label text-nowrap small" for="overlayToggle">显示识别信息</label>
                                             </div>
-                                            <div class="flex-grow-1 d-flex align-items-center mx-2">
+                                            <div class="flex-grow-1 d-flex align-items-center order-3 order-sm-0 w-100" style="flex-basis: 14rem;">
                                                 <small class="me-2 text-nowrap text-muted" style="font-size: 0.75rem;">播放进度</small>
-                                                <input type="range" class="form-range" id="videoProgress" min="0" max="300" step="1" value="0">
+                                                <input type="range" class="form-range" id="videoProgress" aria-label="播放进度" min="0" max="300" step="1" value="0">
                                                 <small id="currentTime" class="ms-2 text-monospace" style="font-size: 0.8rem; width: 40px;">0s</small>
                                             </div>
                                             <button class="btn btn-sm btn-link text-white" type="button" onclick="openSettings('{{ video_task_id }}')">
@@ -178,6 +187,7 @@
                                 <span class="small fw-bold text-uppercase text-muted"><i class="bi bi-list-check me-2"></i>实时识别结果</span>
                                 <span class="badge bg-primary rounded-pill" id="resultCount">0</span>
                             </div>
+                            <div id="videoFlowCounts" class="bg-light px-3 py-2 small" hidden></div>
                             <div class="card-body p-0 bg-white" style="max-height: 250px; overflow-y: auto;">
                                 <ul class="list-group list-group-flush small" id="videoResults">
                                     <li class="list-group-item text-center text-muted py-3">等待分析数据...</li>
@@ -298,6 +308,7 @@
     </div>
 </div>
 
+<script src="{% static 'js/recognition-results.js' %}"></script>
 <script>
     // 保持当前Tab激活状态
     document.addEventListener('DOMContentLoaded', function() {
@@ -315,10 +326,8 @@
                 `;
             }
             
-            // 2. 移除识别结果部分 (现在是在左侧 col-lg-4 的 mt-4 pt-4 border-top 块)
-            const resultBlock = document.querySelector('#image .col-lg-4 .mt-4.pt-4.border-top');
-            if (resultBlock) resultBlock.remove();
-            
+            document.getElementById('imageResults')?.remove();
+
             // 3. 重置文件输入框
             const fileInput = document.getElementById('imageFile');
             if (fileInput) fileInput.value = '';
@@ -366,6 +375,7 @@
         {% endif %}
         
         {% if video_task_id %}
+        const { escapeHtml, kindLabels, formatConfidence, flowCounts } = window.RecognitionResults;
         let isUserInteracting = false;
         let refreshTimer = null;
         let statusTimer = null;
@@ -463,41 +473,31 @@
                         }
                     }
 
+                    const counts = flowCounts(data);
+                    const countsEl = document.getElementById('videoFlowCounts');
+                    countsEl.hidden = !counts;
+                    countsEl.textContent = counts ? `人流量 ${counts.people ?? '—'} · 车流量 ${counts.vehicles ?? '—'}` : '';
+
                     const list = document.getElementById('videoResults');
-                    const countBadge = document.getElementById('resultCount');
-                    list.innerHTML = '';
-                    const arr = data.detections || [];
-                    
-                    if (countBadge) countBadge.textContent = arr.length;
-                    
-                    if (!arr.length) {
-                        list.innerHTML = '<li class="list-group-item text-center text-muted py-3">暂无识别结果</li>';
-                        return;
-                    }
-                    
-                    // 倒序显示
-                    const sortedArr = [...arr].reverse();
-                    
-                    sortedArr.forEach(det => {
-                        const li = document.createElement('li');
-                        li.className = 'list-group-item px-3 py-2';
-                        const plate = det.plate || 'Unknown';
-                        const color = det.color || 'Unknown';
-                        const conf = det.score ? `${det.score}%` : '';
-                        const staticTime = det.static_duration ? `<span class="badge bg-warning text-dark ms-2">静止 ${det.static_duration}s</span>` : '';
-                        
-                        li.innerHTML = `
-                            <div class="d-flex justify-content-between align-items-center mb-1">
-                                <div class="fw-bold text-dark">${plate} <span class="badge bg-light text-secondary border ms-1">${conf}</span></div>
-                                <small class="text-muted text-monospace">${det.timestamp.toFixed(1)}s</small>
-                            </div>
-                            <div class="d-flex align-items-center small">
-                                <span class="text-muted me-2">颜色: ${color}</span>
-                                ${staticTime}
-                            </div>
+                    const detections = data.detections || [];
+                    document.getElementById('resultCount').textContent = detections.length;
+                    list.innerHTML = detections.length ? [...detections].reverse().map(det => {
+                        const kind = det.kind ?? 'plate';
+                        const confidence = formatConfidence(det);
+                        const timestamp = Number.isFinite(det.timestamp) ? `${det.timestamp.toFixed(1)}s` : '';
+                        return `
+                            <li class="list-group-item px-3 py-2">
+                                <div class="d-flex align-items-center gap-2 flex-wrap">
+                                    <span class="badge bg-secondary">${kindLabels[kind] || '事件'}</span>
+                                    <strong class="text-break">${escapeHtml(det.label || det.plate || '—')}</strong>
+                                    ${confidence ? `<small class="text-muted">置信度 ${confidence}</small>` : ''}
+                                    <small class="text-muted ms-auto">${timestamp}</small>
+                                </div>
+                                ${kind === 'plate' && det.color ? `<div class="text-muted small">车身颜色 ${escapeHtml(det.color)}</div>` : ''}
+                                ${det.static_duration > 0 ? `<div class="text-muted small">静止 ${Number(det.static_duration).toFixed(1)}s</div>` : ''}
+                            </li>
                         `;
-                        list.appendChild(li);
-                    });
+                    }).join('') : '<li class="list-group-item text-center text-muted py-3">暂无识别结果</li>';
                 })
                 .catch(() => {});
         }
@@ -513,8 +513,7 @@
             retryCount += 1;
             const base = "{% url 'video_feed_task' video_task_id %}";
             const bust = Date.now();
-            const mode = "{{ mode|default:'lpr' }}";
-            img.src = base + "?mode=" + mode + "&_=" + bust;
+            img.src = base + "?_=" + bust;
         }
         if (img) {
             img.onerror = function() {

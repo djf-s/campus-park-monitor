@@ -1,19 +1,22 @@
 from pathlib import Path
 import os
 
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management.utils import get_random_secret_key
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
+DEBUG = os.environ.get('LPR_DEBUG', '1') == '1'
+SECRET_KEY = os.environ.get('LPR_SECRET_KEY')
+if not SECRET_KEY:
+    if not DEBUG:
+        raise ImproperlyConfigured('LPR_SECRET_KEY is required when LPR_DEBUG=0')
+    SECRET_KEY = get_random_secret_key()
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-t06d4_%$^3k5su0q&5i)tr))hn(@5meh!5f^k@_0dgj&mx25td'
-
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
-
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = [value.strip() for value in os.environ.get(
+    'LPR_ALLOWED_HOSTS', 'localhost,127.0.0.1,[::1]'
+).split(',') if value.strip()]
 
 # Application definition
 
@@ -65,13 +68,20 @@ WSGI_APPLICATION = 'lpr_system.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.mysql',
-        'NAME': 'carsql',
-        'USER': 'root',
-        'PASSWORD': '123456',
-        'HOST': '127.0.0.1',
-        'PORT': '3306',
+        'NAME': os.environ.get('LPR_DB_NAME', 'carsql'),
+        'USER': os.environ.get('LPR_DB_USER', 'root'),
+        'PASSWORD': os.environ.get('LPR_DB_PASSWORD', ''),
+        'HOST': os.environ.get('LPR_DB_HOST', '127.0.0.1'),
+        'PORT': os.environ.get('LPR_DB_PORT', '3306'),
     }
 }
+
+# Zero-service development/acceptance database; MySQL remains the deployment default.
+if os.environ.get('LPR_DB_ENGINE') == 'sqlite':
+    DATABASES['default'] = {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': os.environ.get('LPR_DB_PATH', BASE_DIR / 'db.sqlite3'),
+    }
 
 # Password validation
 # https://docs.djangoproject.com/en/4.2/ref/settings/#auth-password-validators
@@ -114,7 +124,7 @@ STATICFILES_DIRS = [
 ]
 
 # Default primary key field type
-# https://docs.djangoproject.com/en/4= 'django.db.models.BigAutoField'
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 LOGIN_REDIRECT_URL = 'home'
 LOGOUT_REDIRECT_URL = 'login'
@@ -130,7 +140,8 @@ MEDIA_ROOT = BASE_DIR / 'media'
 X_FRAME_OPTIONS = 'SAMEORIGIN'
 
 # Admin creation secret key
-ADMIN_CREATION_SECRET = 'admin123'
+ADMIN_CREATION_SECRET = os.environ.get('LPR_ADMIN_CREATION_SECRET')
+VIDEO_SPOOL_DIR = os.environ.get('LPR_VIDEO_SPOOL_DIR')
 
 # Logging Configuration
 # Ensure logs directory exists

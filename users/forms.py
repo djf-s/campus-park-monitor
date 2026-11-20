@@ -1,4 +1,5 @@
 from django import forms
+from django.utils.crypto import constant_time_compare
 from django.contrib.auth.forms import UserCreationForm
 from django.conf import settings
 from .models import CustomUser
@@ -21,7 +22,8 @@ class CustomUserCreationForm(UserCreationForm):
         admin_key = cleaned_data.get('admin_key')
 
         if role == 'admin':
-            if admin_key != settings.ADMIN_CREATION_SECRET:
-                self.add_error('admin_key', '管理员密钥错误，无法注册为管理员。')
+            secret = settings.ADMIN_CREATION_SECRET
+            if not secret or not admin_key or not constant_time_compare(admin_key, secret):
+                self.add_error('admin_key', '管理员注册未开启，或管理员密钥无效。')
         
         return cleaned_data
