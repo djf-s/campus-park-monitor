@@ -144,6 +144,14 @@ class EventHistoryTests(TestCase):
              ('车牌记录', first.plate_number, self.camera.name, '')],
         )
 
+    def test_filter_form_uses_the_server_query_fields(self):
+        response = self.client.get(self.history_url, {'tab': 'events', 'type': 'device', 'start': '2025-06-15'})
+        self.assertContains(response, 'name="type"')
+        self.assertContains(response, 'value="device" selected')
+        self.assertContains(response, 'name="start" value="2025-06-15"')
+        self.assertContains(response, 'name="end"')
+        self.assertNotContains(response, 'name="event_type"')
+
     def test_event_type_status_and_device_filters_match_page_and_csv(self):
         plate = self._create_event(
             RecognitionEvent, self.event_time, camera=self.camera, plate_number='粤A12345', confidence=0.95,

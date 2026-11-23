@@ -12,10 +12,10 @@
     <input type="hidden" name="tab" value="{{ tab }}">
     {% if tab == 'plates' %}<label class="col-6 col-md-auto">车牌<input class="form-control" name="plate" value="{{ filters.plate }}" placeholder="输入车牌"></label>{% endif %}
     <label class="col-6 col-md-auto">设备<select class="form-select" name="device"><option value="">全部设备</option>{% for device in devices %}<option value="{{ device.id }}"{% if filters.device == device.id|stringformat:'s' %} selected{% endif %}>{{ device.name }}</option>{% endfor %}</select></label>
-    {% if tab != 'plates' %}<label class="col-6 col-md-auto">事件类型<select class="form-select" name="event_type"><option value="">全部类型</option>{% for value, label in event_types %}<option value="{{ value }}"{% if filters.event_type == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
+    {% if tab != 'plates' %}<label class="col-6 col-md-auto">事件类型<select class="form-select" name="type"><option value="">全部类型</option>{% for value, label in event_types %}<option value="{{ value }}"{% if filters.type == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
     {% if tab == 'events' %}<label class="col-6 col-md-auto">处理状态<select class="form-select" name="status"><option value="">全部状态</option>{% for value, label in statuses %}<option value="{{ value }}"{% if filters.status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
-    <label class="col-6 col-md-auto">起始日期<input class="form-control" type="date" name="start_date" value="{{ filters.start_date }}"></label>
-    <label class="col-6 col-md-auto">结束日期<input class="form-control" type="date" name="end_date" value="{{ filters.end_date }}"></label>
+    <label class="col-6 col-md-auto">起始日期<input class="form-control" type="date" name="start" value="{{ filters.start }}"></label>
+    <label class="col-6 col-md-auto">结束日期<input class="form-control" type="date" name="end" value="{{ filters.end }}"></label>
     <div class="col-auto"><button class="btn btn-primary" type="submit">筛选</button> <a class="btn btn-outline-secondary" href="?tab={{ tab }}">清除</a></div>
     {% if tab == 'plates' %}<div class="col-auto"><a class="btn btn-outline-secondary" href="{% url 'export_history_csv' %}?{{ query }}">导出 CSV</a></div>{% endif %}
   </form>
@@ -25,10 +25,10 @@
       <span class="flex-shrink-0 rounded bg-light d-flex align-items-center justify-content-center" style="width:88px;height:56px;overflow:hidden">
         {% if row.evidence_url %}<img src="{{ row.evidence_url }}" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover">{% else %}<small class="text-muted">无抓拍</small>{% endif %}
       </span>
-      <span class="flex-grow-1"><strong>{% if tab == 'plates' %}{{ row.plate|default:'未识别车牌' }}{% else %}{{ row.type_label }}{% endif %}</strong>
+      <span class="flex-grow-1"><strong>{% if tab == 'plates' %}{{ row.plate|default:'未识别车牌' }}{% else %}{{ row.type_label }}{% if row.plate %} · {{ row.plate }}{% endif %}{% endif %}</strong>
         <span class="d-block text-muted small">{{ row.device_name }} · <time datetime="{{ row.event_time|date:'c' }}">{{ row.event_time|date:'m-d H:i:s' }}</time></span>
       </span>
-      {% if tab != 'plates' %}<span class="badge {% if row.status == 'pending' %}text-bg-warning{% elif row.status == 'confirmed' %}text-bg-primary{% else %}text-bg-secondary{% endif %}">{{ row.status_label }}</span>{% endif %}
+      {% if tab != 'plates' %}<span class="badge {% if row.status == 'new' %}text-bg-warning{% elif row.status == 'confirmed' %}text-bg-primary{% else %}text-bg-secondary{% endif %}">{{ row.status_label }}</span>{% endif %}
     </a></li>
     {% empty %}<li class="list-group-item p-4 text-center text-muted">{% if tab == 'pending' %}没有符合条件的待办事件。{% else %}没有符合条件的记录。{% endif %}</li>{% endfor %}
   </ul>
