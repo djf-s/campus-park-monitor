@@ -1,0 +1,22 @@
+.material-desk{max-width:70rem;margin:0 auto;padding:clamp(1rem,3vw,2.5rem);display:grid;gap:1.25rem;color:inherit}
+.material-heading h1,.material-panel h2{margin:0 0 .5rem}
+.material-heading p,.material-panel p{margin:.5rem 0}
+.material-kicker{font-size:.875rem;font-weight:700}
+.material-panel{padding:clamp(1rem,2.5vw,1.5rem);border:1px solid #8795a660;border-radius:.75rem;background:#8795a610;min-width:0}
+.material-form{display:grid;gap:.7rem;justify-items:start}
+.material-form input{max-width:100%}
+.material-form button{border:0;border-radius:.4rem;background:#1555a5;color:#fff;font:inherit;font-weight:700;padding:.55rem 1rem;cursor:pointer}
+.material-error{color:#aa2424;font-weight:700}
+.material-jobs{list-style:none;padding:0;margin:0}
+.material-jobs li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem 1.5rem;padding:.8rem 0;border-bottom:1px solid #8795a640;overflow-wrap:anywhere}
+.material-jobs li:last-child{border:0}
+.material-metrics,.material-figures{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:1rem}
+.material-metrics div{border-left:3px solid #357dc3;padding-left:.75rem}
+.material-metrics dd{margin:0;font-size:1.6rem;font-weight:700}
+.material-figures figure{margin:0;min-width:0}
+.material-figures figcaption{margin-bottom:.5rem;font-weight:700}
+.material-figures img{display:block;width:100%;max-height:28rem;object-fit:contain;background:#8795a620;border-radius:.4rem}
+.material-scroll{overflow-x:auto}
+.material-scroll table{width:100%;border-collapse:collapse;text-align:left}
+.material-scroll th,.material-scroll td{padding:.65rem;border-bottom:1px solid #8795a640}
+.material-panel progress{width:min(100%,30rem);accent-color:#1555a5}

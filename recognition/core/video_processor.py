@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 import uuid
 
@@ -14,7 +14,7 @@ import queue
 from django.utils import timezone
 from django.db import close_old_connections, transaction
 from recognition.models import (
-    AlarmEvent, AlarmRule, AlarmSuppression, HelmetViolation,
+    AlarmEvent, AlarmRule, AlarmSuppression, EventType,
     MonitorCamera, RecognitionEvent, TrafficFlowStat,
 )
 from django.conf import settings
@@ -32,7 +32,7 @@ from .plate_recognition.color_rec import plate_color_rec
 from .car_recognition.car_rec import get_color_and_score
 from .helmet_detector import detect_coco_objects
 from .iou_tracker import IoUTracker
-from . import global_state
+from recognition.event_history import record_alarm, record_helmet
 
 # DeepSort imports
 from .deep_sort_pytorch.utils.parser import get_config
@@ -89,7 +89,6 @@ class VideoProcessor:
 
         self.source = source_address
         self.camera_id = camera_id
-        print(f"DEBUG: VideoProcessor initialized. Source: {self.source}, Camera ID: {self.camera_id}")
         self.cap_backend = None
         
         # 使用单例加载模型
@@ -121,8 +120,9 @@ class VideoProcessor:
             self.flow_init_error = str(exc)
             logger.exception("Could not initialize traffic flow tracking")
 
-        self.processed_ids = set() # Track IDs processed in current interval
-        self.last_flow_save_time = time.time()
+        self.processed_ids = set() # Deduplicate tracks for the tracker lifetime
+        self.flow_started_at = None
+        self.flow_analyzed_at = None
         self.session_flow_stats = {'person': 0, 'vehicle': 0, 'types': {}}
         self.person_conf_thres = 0.45
         self.person_min_h_ratio = 0.03
@@ -199,13 +199,7 @@ class VideoProcessor:
         self._load_alarm_rules()
         self.last_rule_check_time = time.time() # 记录上次检查规则的时间
         
-        self.seek_request = None  # 存储 seek 目标（秒）
         self.stream_generation = 0
-        self._stream_condition = threading.Condition()
-        self._stream_thread = None
-        self._stream_viewers = 0
-        self._stream_chunk = None
-        self._stream_sequence = 0
         
         # --- Save/Write Frequency Controls ---
         self.save_min_interval_per_plate = getattr(settings, 'LPR_SAVE_MIN_INTERVAL_PER_PLATE', 30.0)  # seconds
@@ -400,23 +394,16 @@ class VideoProcessor:
             from recognition.models import ParkingHistory
             with transaction.atomic():
                 lot = ParkingLot.objects.select_for_update().get(id=parking_lot_id)
-                if delta == -1:
-                    lot.current_count = min(lot.total_capacity, lot.current_count + 1)
-                elif delta == 1:
-                    lot.current_count = max(0, lot.current_count - 1)
-                lot.save(update_fields=['current_count'])
-                last_history = ParkingHistory.objects.filter(parking_lot=lot).order_by('-timestamp').first()
-                should_create_history = True
-                if last_history:
-                    dt = timezone.now() - last_history.timestamp
-                    if dt.total_seconds() < 60:
-                        should_create_history = False
-                if should_create_history:
-                    ParkingHistory.objects.create(
-                        parking_lot=lot,
-                        occupied_count=lot.current_count,
-                        available_count=lot.total_capacity - lot.current_count
-                    )
+                previous = lot.current_count
+                lot.current_count = min(lot.total_capacity, max(0, previous - delta))
+                if lot.current_count == previous:
+                    return
+                lot.save(update_fields=['current_count', 'updated_at'])
+                ParkingHistory.objects.create(
+                    parking_lot=lot,
+                    occupied_count=lot.current_count,
+                    available_count=lot.total_capacity - lot.current_count,
+                )
         except Exception as e:
             print(f"Failed to update parking lot: {e}")
         return
@@ -442,50 +429,31 @@ class VideoProcessor:
         )
 
     def stop(self):
-        """停止视频流处理并保存尚未落库的流量。"""
-        with self._inference_lock:
-            self.stopped = True
-            self.save_flow_stats()
-        with self._stream_condition:
-            self._stream_condition.notify_all()
-        self._update_camera_status('offline')
-
-    def _write_flow_stats(self, stats, start_time):
-        if not stats['person'] and not stats['vehicle']:
-            return
-        TrafficFlowStat.objects.create(
-            camera_id=self.camera_id,
-            start_time=start_time,
-            end_time=timezone.now(),
-            person_count=stats['person'],
-            vehicle_count=stats['vehicle'],
-            vehicle_types=stats['types'],
-        )
+        self.stopped = True
 
     def save_flow_stats(self):
-        """保存视频流量区间，写入失败时保留计数以便重试。"""
+        """Flush only intervals with observed flow analysis; a real zero is meaningful."""
         with self._inference_lock:
-            start_time = datetime.fromtimestamp(
-                self.last_flow_save_time, tz=timezone.get_default_timezone() if settings.USE_TZ else None,
-            )
+            if not self.camera_id or self.flow_started_at is None:
+                return
+            zone = timezone.get_default_timezone() if settings.USE_TZ else None
+            stats = self.current_flow_stats
             try:
-                self._write_flow_stats(self.current_flow_stats, start_time)
+                TrafficFlowStat.objects.create(
+                    camera_id=self.camera_id,
+                    start_time=datetime.fromtimestamp(self.flow_started_at, tz=zone),
+                    end_time=datetime.fromtimestamp(self.flow_analyzed_at, tz=zone),
+                    person_count=stats['person'], vehicle_count=stats['vehicle'],
+                    vehicle_types=stats['types'],
+                )
             except Exception as exc:
                 self.last_flow_save_error = str(exc)
                 logger.exception("Could not save traffic flow statistics")
                 return
             self.last_flow_save_error = None
-            self.processed_ids.clear()
-            self.track_class_history.clear()
             self.current_flow_stats = {'person': 0, 'vehicle': 0, 'types': {}}
-            self.last_flow_save_time = time.time()
+            self.flow_started_at = self.flow_analyzed_at = None
 
-    def seek(self, seconds):
-        """设置跳转目标，下一次 process_stream 循环时生效"""
-        self.seek_request = float(seconds)
-        # 跳转时清除轨迹缓存，避免误判静止
-        self.vehicle_tracks.clear()
-    
     def set_overlay(self, enabled):
         self.show_overlay = bool(enabled)
         
@@ -682,282 +650,46 @@ class VideoProcessor:
         except Exception as e:
             print(f"Failed to update camera status: {e}")
 
-    def _create_device_alarm(self, message):
-        """Create device alarm"""
-        if not self.camera_id:
-            return
-            
+    def run_live(self, on_frame, *, is_file=False):
+        """Own one capture attempt. Only the live worker calls this path."""
+        cap = None
+        had_frame = False
+        playback_origin = None
+        consecutive_failures = 0
+        frame_number = 0
         try:
-            # Check for recent similar alarms to avoid spam (e.g. 5 mins)
-            # Use Django timezone
-            from django.utils import timezone as django_tz
-            import datetime
-            cutoff = django_tz.now() - datetime.timedelta(minutes=5)
-            
-            exists = AlarmEvent.objects.filter(
-                camera_id=self.camera_id, 
-                message=message,
-                created_at__gt=cutoff
-            ).exists()
-            
-            if not exists:
-                AlarmEvent.objects.create(
-                    camera_id=self.camera_id,
-                    message=message,
-                    status='new'
-                )
-                print(f"Device Alarm Created: {message}")
-        except Exception as e:
-            print(f"Failed to create device alarm: {e}")
-
-    def process_stream(self):
-        """订阅该处理器的共享 MJPEG 流。"""
-        with self._stream_condition:
-            if self.stopped:
-                return
-            self._stream_viewers += 1
-            self._start_stream_locked()
-            sequence = self._stream_sequence - 1
-
-        try:
-            while True:
-                with self._stream_condition:
-                    self._stream_condition.wait_for(
-                        lambda: self.stopped or self._stream_thread is None
-                        or (self._stream_chunk is not None and self._stream_sequence != sequence)
-                    )
-                    if self.stopped or self._stream_thread is None:
-                        return
-                    sequence = self._stream_sequence
-                    chunk = self._stream_chunk
-                yield chunk
-        finally:
-            with self._stream_condition:
-                self._stream_viewers -= 1
-                if self._stream_viewers == 0:
-                    self.stream_generation += 1
-                    self._stream_chunk = None
-                    self._stream_condition.notify_all()
-
-    def _start_stream_locked(self):
-        if self._stream_thread is None and not self.stopped:
-            self.stream_generation += 1
-            self._stream_thread = threading.Thread(
-                target=self._serve_stream, args=(self.stream_generation,), daemon=True,
-            )
-            self._stream_thread.start()
-
-    def _serve_stream(self, generation):
-        capture = None
-
-        def open_capture():
-            nonlocal capture
-            if capture is not None:
-                capture.release()
-            capture = self._open_capture(source)
-            return capture
-
-        try:
-            with self._inference_lock:
-                self.latest_analysis_result = None
-                self.last_detections = []
             try:
                 source = int(self.source)
             except (TypeError, ValueError):
                 source = self.source
-            cap = open_capture()
-            for chunk in self._stream_frames(source, cap, open_capture, generation):
-                with self._stream_condition:
-                    if self.stopped or generation != self.stream_generation:
-                        break
-                    self._stream_chunk = chunk
-                    self._stream_sequence += 1
-                    self._stream_condition.notify_all()
-        except Exception:
-            logger.exception("Video stream failed")
-        finally:
-            try:
-                if capture is not None:
-                    capture.release()
-                self.save_flow_stats()
-                self._update_camera_status('offline')
-            finally:
-                close_old_connections()
-                with self._stream_condition:
-                    self._stream_thread = None
-                    # 旧流退出期间到达的观看者由下一条流接管。
-                    if self._stream_viewers and generation != self.stream_generation:
-                        self._start_stream_locked()
-                    self._stream_condition.notify_all()
-
-    def _stream_frames(self, source, cap, open_capture, my_generation):
-        if cap and cap.isOpened():
-            self._update_camera_status('online')
-        else:
-            self._update_camera_status('error', "无法连接设备")
-            self._create_device_alarm("设备连接失败: 无法打开视频源")
-            
-        last_heartbeat_time = time.time()
-        
-        # 检查源是否为图片文件（通过扩展名判断，更稳健）
-        # is_image_source = False
-        # if isinstance(source, str) and source.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp')):
-        #     is_image_source = True
-        
-        # first_frame = None
-        # if is_image_source:
-        #      ret, first_frame = cap.read()
-        #      if not ret:
-        #          if cap: cap.release()
-        #          return
-
-        if isinstance(source, str):
-            # 初始跳转逻辑
-            if self.seek_request is not None:
-                try:
-                    cap.set(cv2.CAP_PROP_POS_MSEC, self.seek_request * 1000)
-                    print(f"Seek to {self.seek_request}s")
-                    self.seek_request = None
-                except Exception as e:
-                    print(f"Seek error: {e}")
-
-        frame_count = 0
-        is_local_file = isinstance(source, str) and os.path.isfile(source)
-        playback_clock = None
-        last_playback_timestamp = None
-        read_fail_streak = 0
-        max_read_fail_streak = 30
-        last_open_attempt_time = 0.0
-        open_backoff_seconds = 2.0
-        while True: # 无限循环，直到外部中断或视频无法读取
-            if self.stopped:
-                print("Stream stopped by user request")
-                break
-            
-            # Heartbeat (every 10s)
-            if time.time() - last_heartbeat_time > 10.0:
-                self._update_camera_status('online')
-                last_heartbeat_time = time.time()
-
-            start_time = time.time()
-            frame_count += 1
-            
-            # 检查版本，如果发现新的流已经启动，则当前流自动退出
-            if self.stream_generation != my_generation:
-                print(f"Stream generation {my_generation} aborted (newer gen {self.stream_generation} detected)")
-                break
-
+            cap = self._open_capture(source)
             if cap is None or not cap.isOpened():
-                now = time.time()
-                if now - last_open_attempt_time >= open_backoff_seconds:
-                    last_open_attempt_time = now
-                    try:
-                        if cap is not None:
-                            cap.release()
-                    except Exception:
-                        pass
-                    cap = open_capture()
-                    if cap and cap.isOpened():
-                        self._update_camera_status('online')
-                        open_backoff_seconds = 2.0
-                        continue
-                    self._update_camera_status('error', "无法打开视频源")
-                    open_backoff_seconds = min(10.0, open_backoff_seconds * 1.5)
+                return 'offline', '无法打开视频源'
 
-                msg = "无法打开视频源"
-                try:
-                    if isinstance(source, str):
-                        if not (source.startswith('rtsp://') or source.startswith('http://') or source.startswith('https://')):
-                            msg = "文件不存在" if not os.path.exists(source) else "无法解码视频文件"
-                        else:
-                            msg = "无法连接视频流"
-                    else:
-                        msg = "无法打开摄像头"
-                except Exception:
-                    pass
-
-                processed_frame = np.zeros((360, 640, 3), dtype=np.uint8)
-                cv2.putText(processed_frame, msg, (20, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-                self.current_frame = processed_frame.copy()
-                self.last_detections = []
-                ret, buffer = cv2.imencode('.jpg', processed_frame)
-                if ret:
-                    frame_bytes = buffer.tobytes()
-                    yield (b'--frame\r\n'
-                           b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-                time.sleep(1.0)
-                continue
-
-            processed_frame = None
-            try:
-                # if is_image_source:
-                #     frame = first_frame.copy()
-                #     time.sleep(1.0) 
-                # else:
-                if cap is None or not cap.isOpened():
-                    time.sleep(0.2)
+            self._update_camera_status('online')
+            while not self.stopped:
+                started = time.monotonic()
+                ok, frame = cap.read()
+                captured_at = time.time()
+                if not ok:
+                    if is_file and had_frame:
+                        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                        position = cap.get(cv2.CAP_PROP_POS_FRAMES)
+                        if not frames or position >= frames - 1:
+                            return 'ended', '本地视频已结束'
+                        return 'failed', '本地视频读取中断，不自动重放'
+                    consecutive_failures += 1
+                    if consecutive_failures >= 10:
+                        return 'offline', '读取视频流失败'
+                    time.sleep(0.1)
                     continue
-                
-                # 运行时跳转逻辑
-                if self.seek_request is not None and isinstance(source, str):
-                    try:
-                        cap.set(cv2.CAP_PROP_POS_MSEC, self.seek_request * 1000)
-                        print(f"Runtime Seek to {self.seek_request}s")
-                        self.seek_request = None
-                        playback_clock = None
-                        continue # 跳转后重新 read
-                    except Exception as e:
-                        print(f"Runtime Seek error: {e}")
-                
-                ret, frame = cap.read()
-                if not ret:
-                    if isinstance(source, str):
-                        try:
-                            total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-                            pos_frames = cap.get(cv2.CAP_PROP_POS_FRAMES)
-                        except Exception:
-                            total_frames = 0
-                            pos_frames = 0
-
-                        if is_local_file and total_frames and pos_frames >= max(0, total_frames - 1):
-                            # Never silently replay: that would count the same footage twice.
-                            break
-
-                        read_fail_streak += 1
-                        if read_fail_streak >= max_read_fail_streak:
-                            try:
-                                cap.release()
-                            except Exception:
-                                pass
-                            cap = open_capture()
-                            read_fail_streak = 0
-                            if cap and cap.isOpened():
-                                self._update_camera_status('online')
-                            else:
-                                self._update_camera_status('error', "无法解码视频文件")
-                            time.sleep(0.2)
-                            continue
-
-                        time.sleep(0.05)
-                        continue
-                        # ret, frame = cap.read()
-                        # if not ret:
-                        #     # 重置失败，尝试重新打开
-                        #     if cap: cap.release()
-                        #     cap = open_capture()
-                        #     if cap is None or not cap.isOpened():
-                        #         break
-                        #     ret, frame = cap.read()
-                        #     if not ret: break
-                    else:
-                        # 摄像头流暂时中断
-                        self._update_camera_status('error', "读取视频流失败")
-                        self._create_device_alarm("设备运行异常: 视频流中断")
-                        time.sleep(0.1)
-                        continue
-                else:
-                    read_fail_streak = 0
-                
+                consecutive_failures = 0
+                had_frame = True
+                if captured_at - self.last_rule_check_time >= 5:
+                    self._load_alarm_rules()
+                    self.last_rule_check_time = captured_at
+                    self._update_camera_status('online')
+                frame_number += 1
                 # Resize if image is too large (e.g. > 1280 width) to improve performance
                 h_orig, w_orig = frame.shape[:2]
                 if w_orig > 1280:
@@ -970,57 +702,26 @@ class VideoProcessor:
                 # 如果获取到了帧，先赋值给 processed_frame，确保异常时有图可画
                 processed_frame = frame
 
-                timestamp = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                if is_file:
+                    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+                    if not 1 <= fps <= 240:
+                        fps = 25.0
+                    timestamp = (frame_number - 1) / fps
+                    if self.run_mode == 'play_first':
+                        if playback_origin is None:
+                            playback_origin = time.monotonic()
+                        while not self.stopped and (delay := playback_origin + timestamp - time.monotonic()) > 0:
+                            time.sleep(min(0.1, delay))
+                        captured_at = time.time()
+                else:
+                    timestamp = time.monotonic()
+                if self.stopped:
+                    break
                 self.current_video_time = timestamp
-
-                if is_local_file and self.run_mode == 'play_first':
-                    now = time.monotonic()
-                    if playback_clock is None or timestamp < last_playback_timestamp:
-                        playback_clock = now - timestamp
-                    last_playback_timestamp = timestamp
-                    delay = playback_clock + timestamp - now
-                    if delay > 0:
-                        with self._stream_condition:
-                            self._stream_condition.wait_for(
-                                lambda: self.stopped or my_generation != self.stream_generation,
-                                timeout=delay,
-                            )
-                        if self.stopped or my_generation != self.stream_generation:
-                            break
-
-                # 跳帧逻辑 (快进)
-                # 如果设置了 frame_skip > 0，则跳过部分帧的推理
-                # 但仍然需要更新 processed_frame 以便流继续播放（虽然可能是快进的效果）
-                should_skip_inference = False
-                if self.frame_skip > 0:
-                    if frame_count % (self.frame_skip + 1) != 0:
-                        should_skip_inference = True
-                
-                if should_skip_inference:
-                     # 仅做简单的缩放或原样输出，不跑检测模型
-                     # 这样可以极大提高处理速度
-                     ret, buffer = cv2.imencode('.jpg', processed_frame)
-                     if ret:
-                         frame_bytes = buffer.tobytes()
-                         yield (b'--frame\r\n'
-                                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-                     continue
-
-                self.current_frame = frame.copy() # 缓存当前帧用于截图
-                
-                # 帧率控制
-                if self.target_fps > 0:
-                    time_per_frame = 1.0 / self.target_fps
-                    elapsed = time.time() - start_time
-                    if elapsed < time_per_frame:
-                        time.sleep(time_per_frame - elapsed)
-                
-                # 规则热重载检查 (每 30 帧检查一次，或者每秒检查一次)
-                if frame_count % 30 == 0:
-                    if global_state.LAST_RULE_UPDATE > self.last_rule_check_time:
-                        print(f"Reloading rules... (New update at {global_state.LAST_RULE_UPDATE})")
-                        self._load_alarm_rules()
-                        self.last_rule_check_time = time.time()
+                self.current_frame = frame
+                if self.frame_skip and frame_number % (self.frame_skip + 1):
+                    on_frame(frame, frame, captured_at)
+                    continue
 
                 # 图像预处理 (ROI裁剪 & 增强)
                 processed_frame_for_detect = frame.copy()
@@ -1095,9 +796,9 @@ class VideoProcessor:
                                 processed_frame_for_detect = cv2.GaussianBlur(processed_frame_for_detect, (ksize, ksize), 0)
 
                 frame_origin = (roi_offset_x, roi_offset_y)
-                if self.run_mode == 'play_first':
+                if self.run_mode == 'play_first' and not is_file:
                     self._queue_analysis(
-                        processed_frame_for_detect, timestamp, frame_origin, self.current_frame, my_generation,
+                        processed_frame_for_detect, timestamp, frame_origin, self.current_frame, self.stream_generation,
                     )
                     processed_frame = self._draw_simple_overlay(
                         processed_frame_for_detect.copy(), self.latest_analysis_result or [],
@@ -1106,47 +807,32 @@ class VideoProcessor:
                         self._draw_flow_counts(processed_frame)
                 else:
                     with self._inference_lock:
-                        if my_generation != self.stream_generation:
+                        if self.stopped:
                             break
                         processed_frame, detections = self._run_unified(
-                            processed_frame_for_detect, timestamp, still=False, draw=self.show_overlay,
-                            frame_origin=frame_origin, snapshot_frame=self.current_frame,
+                            processed_frame_for_detect, timestamp, still=False, draw=True,
+                            frame_origin=frame_origin, snapshot_frame=frame,
                         )
                         self.last_detections = self._offset_detections(detections, frame_origin)
-            except Exception as e:
-                print(f"process_stream error: {e}")
-                # 即使检测出错，如果 frame 存在，也应该继续输出视频流
-                if processed_frame is None and 'frame' in locals() and frame is not None:
-                    processed_frame = frame
-                
-                # 在画面上绘制错误信息，帮助诊断 "啥也没有" 的问题
-                if processed_frame is not None:
-                    try:
-                        err_msg = f"Error: {str(e)}"
-                        cv2.putText(processed_frame, "SYSTEM ERROR", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
-                        cv2.putText(processed_frame, err_msg, (10, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-                        
-                        import traceback
-                        tb_lines = traceback.format_exc().splitlines()
-                        y_err = 180
-                        for line in tb_lines[-3:]: # Show last 3 lines
-                            if len(line) > 80: line = line[:80] + "..."
-                            cv2.putText(processed_frame, line, (10, y_err), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-                            y_err += 20
-                    except:
-                        pass
-
-                if processed_frame is None:
-                    time.sleep(0.2)
-                    continue
-            
-            ret, buffer = cv2.imencode('.jpg', processed_frame)
-            if not ret:
-                continue
-            frame_bytes = buffer.tobytes()
-            
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+                if frame_origin != (0, 0) or processed_frame.shape != frame.shape:
+                    annotated = frame.copy()
+                    rh, rw = processed_frame.shape[:2]
+                    annotated[roi_offset_y:roi_offset_y + rh, roi_offset_x:roi_offset_x + rw] = processed_frame
+                else:
+                    annotated = processed_frame
+                on_frame(frame, annotated, captured_at)
+                if self.target_fps > 0:
+                    time.sleep(max(0, 1.0 / self.target_fps - (time.monotonic() - started)))
+            return 'paused', '设备已停用'
+        finally:
+            self.stopped = True
+            if cap is not None:
+                cap.release()
+            if self.analysis_thread is not None:
+                self.analysis_thread.join()
+            self.save_flow_stats()
+            self._update_camera_status('offline')
+            close_old_connections()
 
     def _detect_helmets(self, frame, canvas, objects, timestamp):
         detections = []
@@ -1231,15 +917,23 @@ class VideoProcessor:
         ffmpeg_backend = getattr(cv2, "CAP_FFMPEG", cv2.CAP_ANY)
         dshow_backend = getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY)
         is_file = isinstance(source, str) and (os.path.splitext(source)[1].lower() in {'.mp4', '.avi', '.mov', '.mkv'})
-        if is_url or is_file:
-            backends = [ffmpeg_backend, cv2.CAP_ANY, dshow_backend]
+        if is_url:
+            backends = [ffmpeg_backend]
+        elif is_file:
+            backends = [ffmpeg_backend, cv2.CAP_ANY]
         else:
             backends = [cv2.CAP_ANY, ffmpeg_backend, dshow_backend]
 
         def _try_open(one_source):
             for b in backends:
                 try:
-                    cap = cv2.VideoCapture(one_source, b)
+                    if is_url:
+                        cap = cv2.VideoCapture(one_source, b, [
+                            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                            cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000,
+                        ])
+                    else:
+                        cap = cv2.VideoCapture(one_source, b)
                     ok = cap.isOpened()
                     print(f"open backend {b}: {ok}")
                     if ok:
@@ -1308,8 +1002,6 @@ class VideoProcessor:
     def _save_detections(self, detections, frame, *, still):
         self._save_plate_detections([det for det in detections if det['kind'] == 'plate'], frame)
         self._save_helmet_violations(detections, frame, still=still)
-        if not still and time.time() - self.last_flow_save_time >= (60 if self.camera_id else 5):
-            self.save_flow_stats()
 
     def _save_helmet_violations(self, detections, frame, *, still):
         current_time = time.time()
@@ -1329,8 +1021,9 @@ class VideoProcessor:
                 alarm_type='helmet_violation', crop_box=box,
             )
             try:
-                HelmetViolation.objects.create(
-                    camera_id=self.camera_id, confidence=confidence, snapshot_path=snapshot_path,
+                record_helmet(
+                    camera=MonitorCamera(pk=self.camera_id), confidence=confidence, snapshot_path=snapshot_path,
+                    dedupe_key=f'helmet:{self.camera_id}:{uuid.uuid4().hex}',
                 )
             except Exception:
                 logger.exception("Could not save helmet violation")
@@ -1410,18 +1103,8 @@ class VideoProcessor:
                         pass
                     
                     if is_new_alarm:
-                        self._check_alarm(rec_event, rule_plate=det.get('rule_plate'))
+                        self._check_alarm(rec_event, rule_plate=det.get('rule_plate'), kind=alarm_type)
                         
-                        if random.random() < 0.1:
-                            count = AlarmEvent.objects.count()
-                            limit = 1000
-                            if count > limit:
-                                delete_count = count - limit
-                                ids = list(AlarmEvent.objects.order_by('created_at').values_list('id', flat=True)[:delete_count])
-                                if ids:
-                                    AlarmEvent.objects.filter(id__in=ids).delete()
-                                    print(f"Auto-cleaned {len(ids)} old alarm records")
-                    
                 except Exception as e:
                     print(f"Error saving event: {e}")
             
@@ -1465,47 +1148,34 @@ class VideoProcessor:
             return True
         return False
 
-    def _check_alarm(self, rec_event, rule_plate=None):
-        # Normalize recognition result
-        normalized_rec_plate = rule_plate if rule_plate else rec_event.plate_number.replace(" ", "").upper()
-        
-        # 1. Check Suppression (屏蔽检测)
-        # Direct DB query is safer for immediate effect
-        # Or use cache if performance is concern. Let's use direct query for now as alarm rate is low.
+    def _check_alarm(self, rec_event, rule_plate=None, kind=None):
+        normalized = rule_plate or rec_event.plate_number.replace(" ", "").upper()
         now = timezone.now()
-        if AlarmSuppression.objects.filter(plate=normalized_rec_plate, end_time__gt=now).exists():
-            # print(f"Alarm suppressed for {normalized_rec_plate}")
+        if AlarmSuppression.objects.filter(plate=normalized, end_time__gt=now).exists():
             return
-
-        # 3. Check Important Plate Rule
-        if normalized_rec_plate in self.alarm_plates:
-            rule = self.alarm_plates[normalized_rec_plate]
-            # Avoid duplicate alarms for same event (though VideoProcessor debounce handles event creation frequency)
-            AlarmEvent.objects.create(
-                rule=rule,
-                recognition_event=rec_event,
-                message=f"发现重点车牌: {rec_event.plate_number}",
-                status='new'
-            )
-            return # 优先处理重点车牌
-            
-        # 4. Check Specific Static Timeout Rule (专属规则 -> 弹窗)
-        if normalized_rec_plate in self.specific_static_rules:
-            threshold, rule = self.specific_static_rules[normalized_rec_plate]
-            if rec_event.static_duration > threshold:
-                AlarmEvent.objects.create(
-                    rule=rule,
-                    recognition_event=rec_event,
-                    message=f"车辆静止超时: {rec_event.plate_number} ({rec_event.static_duration}s)",
-                    status='new'
-                )
-                return # 触发专属规则后返回
-        
-        # 5. Global Static Rule (全局规则 -> 不弹窗)
-        # 即使满足全局规则，我们也不创建 AlarmEvent，这样前端就不会弹窗。
-        # 但前端 Sidebar 依然会根据 RecognitionEvent 的 alarm_type='static' 显示黄色记录。
-        # 所以这里不需要做任何事。
-        pass
+        if kind == 'plate' and normalized in self.alarm_plates:
+            event_type = EventType.WATCHLIST
+            rule = self.alarm_plates[normalized]
+            reason = f'识别结果匹配已启用的重点车牌规则：{normalized}。重点关注不等于违规。'
+        elif kind == 'static':
+            candidates = [self.specific_static_rules[normalized]] if normalized in self.specific_static_rules else self.static_rules
+            matched = next(((threshold, rule) for threshold, rule in candidates
+                            if rec_event.static_duration >= threshold), None)
+            if not matched:
+                return
+            threshold, rule = matched
+            event_type = EventType.DWELL
+            reason = f'估计停留 {rec_event.static_duration:g} 秒，已超过 {threshold:g} 秒的规则阈值。'
+        else:
+            return
+        if AlarmEvent.objects.filter(camera_id=self.camera_id, event_type=event_type, rule=rule,
+                                    plate_number=normalized, created_at__gte=now - timedelta(seconds=30)).exists():
+            return
+        record_alarm(
+            event_type=event_type, message=f'{event_type.label}：{normalized}', rule=rule,
+            recognition_event=rec_event, plate_number=normalized, reason=reason,
+            dedupe_key=f'{event_type.value}:{self.camera_id}:{rec_event.pk}',
+        )
 
     def _is_valid_plate(self, plate):
         if not plate:
@@ -1708,7 +1378,7 @@ class VideoProcessor:
             label = f"L{index} Up:{counts['up']} Down:{counts['down']}"
             cv2.putText(canvas, label, (10, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
         cv2.putText(
-            canvas, f"Total: {len(self.processed_ids)}", (20, 40),
+            canvas, f"Tracks: {self.session_flow_stats['person'] + self.session_flow_stats['vehicle']}", (20, 40),
             cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2,
         )
 
@@ -1754,6 +1424,12 @@ class VideoProcessor:
             torch.tensor([obj['confidence'] for obj in objects], dtype=torch.float32),
             frame,
         )
+        live_ids = (set(self.deepsort.tracks) if isinstance(self.deepsort, IoUTracker)
+                    else {track.track_id for track in self.deepsort.tracker.tracks})
+        self.processed_ids.intersection_update(live_ids)
+        for cache in (self.track_class_history, self.track_side_status):
+            for key in cache.keys() - live_ids:
+                del cache[key]
         matched = {}
         remaining = set(range(len(objects)))
         for x1, y1, x2, y2, track_id in tracks:
@@ -1897,6 +1573,7 @@ class VideoProcessor:
             canvas = frame.copy() if draw else None
             detections = []
             objects = []
+            objects_analyzed = False
 
             if self.flow_model is not None:
                 try:
@@ -1907,11 +1584,21 @@ class VideoProcessor:
                             self.helmet_detector.img_size if self.helmet_ready else 640,
                             self.conf_thres, self.iou_thres, [0, 1, 2, 3, 5, 7],
                         )
+                    objects_analyzed = True
                 except Exception:
                     logger.exception("Shared object detection failed")
 
             try:
-                detections.extend(self._detect_flow(frame, canvas, objects, timestamp, still))
+                if objects_analyzed:
+                    mark = time.time()
+                    if not still and self.camera_id and self.flow_ready and self.flow_started_at is not None and (
+                            mark - self.flow_analyzed_at > 10 or mark - self.flow_started_at >= 60):
+                        self.save_flow_stats()
+                    detections.extend(self._detect_flow(frame, canvas, objects, timestamp, still))
+                    if not still and self.camera_id and self.flow_ready:
+                        if self.flow_started_at is None:
+                            self.flow_started_at = mark
+                        self.flow_analyzed_at = mark
             except Exception:
                 logger.exception("Traffic flow detection failed")
 
@@ -1930,10 +1617,11 @@ class VideoProcessor:
             except Exception:
                 logger.exception("Plate detection failed")
 
-            self._save_detections(
-                self._offset_detections(detections, frame_origin),
-                frame if snapshot_frame is None else snapshot_frame, still=still,
-            )
+            if self.camera_id and not still:
+                self._save_detections(
+                    self._offset_detections(detections, frame_origin),
+                    frame if snapshot_frame is None else snapshot_frame, still=False,
+                )
             return canvas if draw else frame, detections
 
     def _detect_plates(self, img0, orgimg, timestamp, objects, still):
@@ -2243,7 +1931,7 @@ class VideoProcessor:
                                             # 如果不需要弹窗，检查是否已记录过 (Sidebar)
                                             if not track.get('alarm_sent'):
                                                 track['alarm_sent'] = True
-                                                # is_new_alarm = False (不弹窗)
+                                                is_new_alarm = True
                         else:
                              # 如果是重点车牌，同时也静止了，我们可以选择更新 track 的状态，但不改变颜色
                              if track and (static_duration > 0):

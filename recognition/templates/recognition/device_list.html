@@ -58,18 +58,25 @@
                         <td><span class="badge bg-light text-dark border">{{ device.get_source_type_display }}</span></td>
                         <td title="{{ device.source_address }}" class="text-muted small font-monospace">{{ device.source_address|truncatechars:30 }}</td>
                         <td>
-                            {% if device.status == 'online' %}
+                            {% if device.desk_status == 'live' %}
                                 <span class="badge bg-success-subtle text-success border border-success"><i class="bi bi-circle-fill me-1 small"></i>在线</span>
-                            {% elif device.status == 'error' %}
+                            {% elif device.desk_status == 'failed' %}
                                 <span class="badge bg-danger-subtle text-danger border border-danger"><i class="bi bi-exclamation-circle-fill me-1 small"></i>异常</span>
+                            {% elif device.desk_status == 'ended' %}<span class="badge bg-secondary">文件已结束</span>
+                            {% elif device.desk_status == 'paused' %}<span class="badge bg-secondary">已停用</span>
+                            {% elif device.desk_status == 'connecting' %}<span class="badge bg-warning text-dark">连接中</span>
+                            {% elif device.desk_status == 'unavailable' %}<span class="badge bg-secondary">分析服务离线</span>
                             {% else %}
                                 <span class="badge bg-secondary-subtle text-secondary border border-secondary"><i class="bi bi-dash-circle me-1 small"></i>离线</span>
                             {% endif %}
                         </td>
-                        <td class="small">{{ device.get_runtime_display }}</td>
+                        <td class="small">{% if device.desk_status == 'live' %}{{ device.get_runtime_display }}{% else %}—{% endif %}</td>
                         <td class="small text-muted">{{ device.last_heartbeat|date:"m-d H:i:s"|default:"-" }}</td>
                         <td class="text-danger small text-truncate" style="max-width: 150px;" title="{{ device.error_message }}">{{ device.error_message|default:"" }}</td>
                         <td class="text-end pe-3">
+                            <form class="d-inline" method="post" action="{% url 'device_active' device.id %}">{% csrf_token %}
+                                <button class="btn btn-sm btn-outline-secondary" name="action" value="{% if device.is_active %}pause{% else %}enable{% endif %}">{% if device.is_active %}停用{% else %}启用{% endif %}</button>
+                            </form>
                             <div class="btn-group">
                                 <a href="{% url 'device_edit' device.id %}" class="btn btn-sm btn-outline-secondary" title="编辑">
                                     <i class="bi bi-pencil-square"></i>

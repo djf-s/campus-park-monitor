@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}告警音效 · 园区值班台{% endblock %}
+{% block content %}
+<section class="desk-heading mb-4"><div><p class="desk-eyebrow">系统设置</p><h1>告警音效</h1><p>值班人员在实时监控打开声音后，才会播放新待办提示音。</p></div></section>
+<div class="row g-3">
+  <div class="col-lg-8"><section class="desk-panel p-3"><h2 class="h5">提示音</h2>
+    <form method="post" class="d-grid gap-2">{% csrf_token %}
+      <label class="d-flex align-items-center gap-2 flex-wrap border-bottom pb-2"><input type="radio" name="sound" value="builtin" checked> 系统默认 <audio controls preload="none" src="{% static 'sounds/alarm.wav' %}"></audio></label>
+      {% for sound in sounds %}<div class="d-flex align-items-center gap-2 flex-wrap border-bottom pb-2">
+        <label><input type="radio" name="sound" value="{{ sound.pk }}" {% if sound.is_default %}checked{% endif %}> {{ sound.name }}</label>
+        <audio controls preload="none" src="{{ sound.file.url }}"></audio>
+        <button type="submit" form="delete-sound-{{ sound.pk }}" class="btn btn-sm btn-outline-danger">删除</button>
+      </div>{% endfor %}
+      <div><button class="btn btn-primary" name="action" value="default">保存默认音效</button></div>
+    </form>
+    {% for sound in sounds %}<form id="delete-sound-{{ sound.pk }}" method="post" hidden>{% csrf_token %}<input type="hidden" name="sound" value="{{ sound.pk }}"><input type="hidden" name="action" value="delete"></form>{% endfor %}
+  </section></div>
+  <div class="col-lg-4"><section class="desk-panel p-3"><h2 class="h5">添加音效</h2>
+    <form method="post" enctype="multipart/form-data" class="d-grid gap-3">{% csrf_token %}
+      <label>名称 <input class="form-control" name="name" maxlength="100" placeholder="不填则使用文件名"></label>
+      <label>音频 <input class="form-control" type="file" name="file" accept=".mp3,.wav,.ogg" required></label>
+      <small class="text-muted">MP3、WAV 或 OGG，不超过 10 MB。</small>
+      <button class="btn btn-outline-primary" name="action" value="upload">添加</button>
+    </form>
+  </section></div>
+</div>
+{% endblock %}

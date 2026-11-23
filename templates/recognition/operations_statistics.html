@@ -1,0 +1,30 @@
+{% extends 'base.html' %}
+{% block title %}运营统计 · 园区值班台{% endblock %}
+{% block content %}
+<header class="desk-heading mb-3"><div><p class="desk-eyebrow">园区运营</p><h1>运营统计</h1><p>查看停车容量和设备采集的人车流量。</p></div></header>
+<form method="get" class="desk-panel p-3 mb-3 d-flex gap-3 flex-wrap align-items-end">
+  <label>时段<select name="period" class="form-select">{% for key,label in periods.items %}<option value="{{ key }}"{% if key == period %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+  <label>流量设备<select name="device" class="form-select"><option value="">全部设备</option>{% for cam in cameras %}<option value="{{ cam.pk }}"{% if cam.pk == device %} selected{% endif %}>{{ cam.name }}{% if cam.is_deleted %}（已移除）{% endif %}</option>{% endfor %}</select></label>
+  <label>停车场<select name="lot" class="form-select"><option value="">全部停车场</option>{% for lot in lots %}<option value="{{ lot.pk }}"{% if lot.pk == lot_id %} selected{% endif %}>{{ lot.name }}</option>{% endfor %}</select></label>
+  <button type="submit" class="btn btn-primary">应用筛选</button>
+</form>
+<section class="desk-panel p-3 mb-3" aria-labelledby="parking-title">
+  <div class="d-flex flex-wrap justify-content-between gap-2 mb-3"><div><h2 class="h5" id="parking-title">当前停车占用</h2><p class="text-muted mb-0">由出入口计数和人工校准更新，不是逐车位实时识别。</p></div>
+  {% if user.is_superuser or user.role == 'admin' %}<a class="btn btn-sm btn-outline-primary align-self-start" href="{% url 'parking_settings' %}">配置停车场</a>{% endif %}</div>
+  <div class="row g-3">{% for card in parking_cards %}<div class="col-md-6 col-xl-4"><article class="border rounded p-3 h-100">
+    <div class="d-flex align-items-center justify-content-between gap-2"><h3 class="h6 mb-0">{{ card.lot.name }}</h3>{% if user.is_superuser or user.role == 'admin' %}<a href="{% url 'parking_edit' card.lot.pk %}">校准</a>{% endif %}</div>
+    <dl class="d-flex justify-content-between gap-2 my-3"><div><dt>已用</dt><dd class="fs-4 mb-0">{{ card.lot.current_count }}</dd></div><div><dt>可用</dt><dd class="fs-4 mb-0">{{ card.available }}</dd></div><div><dt>容量</dt><dd class="fs-4 mb-0">{{ card.lot.total_capacity }}</dd></div></dl>
+    <p class="small text-muted mb-1">更新：{{ card.lot.updated_at|date:'m-d H:i' }}</p>
+    <p class="small mb-0">{% for gate in card.gates %}<span class="badge bg-light text-dark border">{{ gate.get_role_display }} · {{ gate.name }}{% if not gate.is_active %}（停用）{% endif %}</span> {% empty %}未绑定出入口{% endfor %}</p>
+  </article></div>{% empty %}<p class="text-muted">还没有配置停车场。</p>{% endfor %}</div>
+  {% if parking_cards %}<details class="mt-3"><summary>查看时段内的车位变化</summary><ul class="my-2">{% for item in changes %}<li>{{ item.timestamp|date:'m-d H:i' }} · {{ item.parking_lot.name }} · 已用 {{ item.occupied_count }} / 可用 {{ item.available_count }}</li>{% empty %}<li>所选时段没有车位变化记录。</li>{% endfor %}</ul><a href="{% url 'export_statistics_data' %}?{{ query }}&amp;kind=parking">导出车位记录</a></details>{% endif %}
+</section>
+<section class="desk-panel p-3" aria-labelledby="flow-title">
+  <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3"><div><h2 id="flow-title" class="h5">人流与车流</h2><p class="text-muted mb-0">按单设备去重的轨迹数，跨设备汇总可能重复；不是园区独立人数或进出人数。</p></div><a class="btn btn-sm btn-outline-secondary" href="{% url 'export_statistics_data' %}?{{ query }}&amp;kind=flow">导出流量</a></div>
+  <p class="small text-muted">无分析记录：{{ missing }} 个时段。已有数据不代表整段全覆盖；未分析记为缺测，不记为零。</p>
+  <table class="table table-sm align-middle mb-0"><thead><tr><th scope="col">时段起点</th><th scope="col">行人轨迹</th><th scope="col">车辆轨迹</th></tr></thead><tbody>
+    {% for row in rows %}<tr><th scope="row">{{ row.label }}</th>{% if row.sample %}<td>{{ row.sample.0 }} <meter class="stats-meter" min="0" max="100" value="{{ row.people_bar }}" aria-hidden="true"></meter></td><td>{{ row.sample.1 }} <meter class="stats-meter" min="0" max="100" value="{{ row.vehicle_bar }}" aria-hidden="true"></meter></td>{% else %}<td colspan="2" class="text-muted">— 无分析记录</td>{% endif %}</tr>
+    {% empty %}<tr><td colspan="3">暂无已结束的采样时段。</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+{% endblock %}

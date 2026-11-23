@@ -45,9 +45,10 @@
                         </button>
                     </div>
                     <div class="col-md-3">
-                        <a href="{% url 'run_cleanup_now' %}" class="btn btn-outline-danger w-100" onclick="return confirm('确定要立即运行清理吗？这将永久删除旧数据。')">
+                        <button class="btn btn-outline-danger w-100" type="submit" formnovalidate
+                                formaction="{% url 'run_cleanup_now' %}" onclick="return confirm('确定要立即运行清理吗？这将永久删除旧数据。');">
                             <i class="bi bi-trash me-1"></i>立即运行清理
-                        </a>
+                        </button>
                     </div>
                 </form>
             </div>

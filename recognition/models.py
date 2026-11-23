@@ -96,7 +96,29 @@ class RecognitionEvent(models.Model):
     def __str__(self):
         return f"{self.plate_number} - {self.timestamp}"
 
+class EventType(models.TextChoices):
+    HELMET = 'helmet', '疑似未戴头盔'
+    WATCHLIST = 'watchlist', '重点车牌命中'
+    DWELL = 'dwell', '车辆停留超时'
+    DEVICE = 'device', '设备异常'
+    UNCLASSIFIED = 'unclassified', '历史未分类'
+
+
+class EventStatus(models.TextChoices):
+    NEW = 'new', '待复核'
+    CONFIRMED = 'confirmed', '待结案'
+    FALSE_POSITIVE = 'false_positive', '误报'
+    CLOSED = 'closed', '已结案'
+    LEGACY_PROCESSED = 'processed', '历史已处理'
+
+
 class HelmetViolation(models.Model):
+    status = models.CharField(max_length=20, choices=EventStatus.choices, default=EventStatus.NEW)
+    dedupe_key = models.CharField(max_length=160, unique=True, null=True, blank=True)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    closed_at = models.DateTimeField(null=True, blank=True)
     camera = models.ForeignKey(MonitorCamera, on_delete=models.SET_NULL, null=True, blank=True, verbose_name="来源设备")
     confidence = models.FloatField(verbose_name="置信度")
     snapshot_path = models.CharField(max_length=500, verbose_name="抓拍图片路径", blank=True, null=True)
@@ -131,13 +153,18 @@ class AlarmRule(models.Model):
         return f"{self.name} ({self.get_rule_type_display()})"
 
 class AlarmEvent(models.Model):
-    STATUS_CHOICES = (
-        ('new', '未处理'),
-        ('processed', '已处理'),
-    )
+    STATUS_CHOICES = EventStatus.choices
+    event_type = models.CharField(max_length=20, choices=EventType.choices, default=EventType.UNCLASSIFIED)
+    reason = models.TextField(blank=True)
+    snapshot_path = models.CharField(max_length=500, blank=True)
+    plate_number = models.CharField(max_length=32, blank=True)
+    dedupe_key = models.CharField(max_length=160, unique=True, null=True, blank=True)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     
     rule = models.ForeignKey(AlarmRule, on_delete=models.SET_NULL, null=True, blank=True, verbose_name="触发规则")
-    recognition_event = models.ForeignKey(RecognitionEvent, on_delete=models.CASCADE, null=True, blank=True, verbose_name="关联识别记录")
+    recognition_event = models.ForeignKey(RecognitionEvent, on_delete=models.SET_NULL, null=True, blank=True, verbose_name="关联识别记录")
     camera = models.ForeignKey(MonitorCamera, on_delete=models.SET_NULL, null=True, blank=True, verbose_name="关联设备")
     message = models.CharField(max_length=255, verbose_name="告警消息")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='new', verbose_name="处理状态")

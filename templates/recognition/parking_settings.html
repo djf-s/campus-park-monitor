@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+{% block title %}停车配置 · 园区值班台{% endblock %}
+{% block content %}
+<a href="{% url 'statistics' %}">← 返回运营统计</a>
+<header class="desk-heading my-3"><div><p class="desk-eyebrow">系统设置</p><h1>{% if lot %}校准停车场{% else %}配置停车场{% endif %}</h1><p>以人工核对值作为占用基准；绑定的入口和出口随后更新占用。</p></div></header>
+<nav class="d-flex flex-wrap gap-2 mb-3" aria-label="切换停车场"><a class="btn btn-sm btn-outline-primary" href="{% url 'parking_settings' %}">新增停车场</a>{% for item in lots %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'parking_edit' item.pk %}">{{ item.name }}</a>{% endfor %}</nav>
+<form method="post" class="desk-panel p-3">{% csrf_token %}
+  <div class="row g-3 mb-3"><label class="col-md-6">名称<input class="form-control" name="name" value="{{ lot.name|default:'' }}" maxlength="100" required></label><label class="col-md-3">车位容量<input class="form-control" name="capacity" type="number" min="1" max="1000000" value="{{ lot.total_capacity|default:100 }}" required></label><label class="col-md-3">已用车位<input class="form-control" name="occupied" type="number" min="0" value="{{ lot.current_count|default:0 }}" required></label></div>
+  <fieldset class="mb-3"><legend class="h6">绑定出入口</legend><p class="small text-muted">每台设备最多对应一个方向。不勾选表示不承担计数。</p>{% if devices %}
+    <table class="table table-sm"><thead><tr><th>设备</th><th>入口</th><th>出口</th></tr></thead><tbody>{% for cam in devices %}<tr><th scope="row">{{ cam.name }}{% if not cam.is_active %}（停用）{% endif %}</th><td><input type="checkbox" class="form-check-input" name="entry" value="{{ cam.pk }}" aria-label="{{ cam.name }}为入口"{% if cam.role == 'entry' and cam.parking_lot_id == lot.pk %} checked{% endif %}></td><td><input type="checkbox" class="form-check-input" name="exit" value="{{ cam.pk }}" aria-label="{{ cam.name }}为出口"{% if cam.role == 'exit' and cam.parking_lot_id == lot.pk %} checked{% endif %}></td></tr>{% endfor %}</tbody></table>
+  {% else %}<p class="text-muted">没有可选设备，可以先保存停车场。</p>{% endif %}</fieldset>
+  <button class="btn btn-primary" type="submit">保存配置与校准值</button>
+</form>
+{% endblock %}

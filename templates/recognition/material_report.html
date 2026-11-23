@@ -1,0 +1,52 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}材料分析报告{% endblock %}
+{% block extra_head %}
+{{ block.super }}<link rel="stylesheet" href="{% static 'css/material-analysis.css' %}">
+{% if job.state == 'queued' or job.state == 'running' %}<script defer src="{% static 'js/material-analysis.js' %}"></script>{% endif %}
+{% endblock %}
+{% block content %}
+<section class="material-desk" aria-labelledby="material-title">
+  <header class="material-heading"><p class="material-kicker"><a href="{% url 'upload_center' %}">← 我的分析任务</a></p><h1 id="material-title">材料分析报告</h1><p>{{ job.name }} · {% if job.kind == 'video' %}录像{% else %}图片{% endif %} · 仅本人可见</p></header>
+  {% if job.state == 'completed' %}
+    <section class="material-panel" aria-labelledby="result-title">
+      <h2 id="result-title">识别结果{% if job.kind == 'video' %} · 单帧峰值{% endif %}</h2>
+      <dl class="material-metrics">{% for row in job.report.counts %}<div><dt>{{ row.label }}</dt><dd>{{ row.count }}</dd></div>{% endfor %}</dl>
+      {% if job.kind == 'video' %}<p>本次共分析 {{ progress.frames }} 帧。峰值不代表独立人数或车次；关键帧和时间线为抽样展示。</p>
+      {% else %}<p>识别车牌：{% for plate in job.report.plates %}{{ plate }}{% if not forloop.last %}、{% endif %}{% empty %}未识别到车牌{% endfor %}</p>{% endif %}
+    </section>
+    {% if job.kind == 'image' %}
+      <section class="material-panel" aria-labelledby="images-title">
+        <h2 id="images-title">图片对照</h2>
+        <div class="material-figures">
+          <figure><figcaption>原始材料</figcaption><a href="{% url 'material_asset' job.id 'original' %}"><img src="{% url 'material_asset' job.id 'original' %}" alt="上传的原始图片"></a></figure>
+          <figure><figcaption>识别标注</figcaption><a href="{% url 'material_asset' job.id 'annotated' %}"><img src="{% url 'material_asset' job.id 'annotated' %}" alt="绘有识别框和标签的图片"></a></figure>
+        </div>
+      </section>
+    {% else %}
+      <p><a href="{% url 'material_asset' job.id 'original' %}">下载原始录像</a></p>
+      <section class="material-panel" aria-labelledby="keyframes-title">
+        <h2 id="keyframes-title">关键帧</h2>
+        <div class="material-figures">{% for entry in job.report.keyframes %}<figure><figcaption>第 {{ entry.frame }} 帧{% if entry.seconds != None %} · {{ entry.seconds }} 秒{% endif %}</figcaption><a href="{% url 'material_asset' job.id entry.asset %}"><img loading="lazy" src="{% url 'material_asset' job.id entry.asset %}" alt="第 {{ entry.frame }} 帧识别标注"></a></figure>{% endfor %}</div>
+      </section>
+      <section class="material-panel" aria-labelledby="timeline-title">
+        <h2 id="timeline-title">识别时间线</h2>
+        {% if not job.report.has_timestamps %}<p>此录像没有可靠的时间信息，按帧号展示。</p>{% endif %}
+        <div class="material-scroll"><table><thead><tr><th scope="col">帧</th><th scope="col">时间</th><th scope="col">识别数量</th><th scope="col">车牌</th></tr></thead><tbody>
+          {% for entry in job.report.timeline %}<tr><th scope="row">{{ entry.frame }}</th><td>{% if entry.seconds != None %}{{ entry.seconds }} 秒{% else %}—{% endif %}</td><td>{% for count in entry.counts %}{{ count.label }} {{ count.count }}{% if not forloop.last %} · {% endif %}{% endfor %}</td><td>{% for plate in entry.plates %}{{ plate }}{% if not forloop.last %}、{% endif %}{% empty %}—{% endfor %}</td></tr>{% endfor %}
+        </tbody></table></div>
+      </section>
+    {% endif %}
+  {% elif job.state == 'failed' %}
+    <section class="material-panel"><h2>分析失败</h2><p class="material-error" role="alert">{{ progress.error }}</p><p><a href="{% url 'material_asset' job.id 'original' %}">下载原始材料</a></p></section>
+  {% else %}
+    <section class="material-panel" data-material-status="{% url 'material_status' job.id %}">
+      <h2>分析进度</h2>
+      <p data-material-message role="status">{% if job.state == 'queued' %}等待分析{% else %}正在分析{% endif %} · 已处理 {{ progress.frames }} 帧</p>
+      <progress data-material-progress aria-label="分析进度" max="100"{% if progress.percent != None %} value="{{ progress.percent }}"{% endif %}></progress>
+      <p>可关闭此页，稍后从“我的分析任务”查看结果。</p>
+      <noscript><p>刷新页面可查看最新进度。</p></noscript>
+    </section>
+  {% endif %}
+</section>
+{% endblock %}

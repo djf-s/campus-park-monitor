@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}{{ row.type_label }} · 园区值班台{% endblock %}
+{% block content %}
+<section class="container-fluid py-3 py-md-4" aria-labelledby="detail-title">
+  <a class="text-decoration-none" href="{% url 'history' %}?tab={% if row.kind == 'plate' %}plates{% else %}events{% endif %}">← 返回{% if row.kind == 'plate' %}车牌记录{% else %}事件中心{% endif %}</a>
+  <header class="my-3"><h1 class="h3" id="detail-title">{{ row.type_label }}</h1><p class="text-muted mb-0">{{ row.device_name }} · {{ row.event_time|date:'Y-m-d H:i:s' }}</p></header>
+  <div class="row g-3"><div class="col-lg-8"><div class="card h-100"><div class="card-body">
+    <h2 class="h5">现场证据</h2>
+    {% if row.evidence_url %}<a href="{{ row.evidence_url }}" target="_blank" rel="noopener"><img class="img-fluid rounded" src="{{ row.evidence_url }}" alt="{{ row.type_label }}的现场抓拍"></a>{% else %}<p class="text-muted">本条记录没有可用抓拍。</p>{% endif %}
+    {% if camera and camera.is_active %}<p class="mt-3 mb-0"><a href="{% url 'monitor' %}?camera={{ camera.id }}">查看该设备实时画面</a><small class="d-block text-muted">实时画面不是历史回放。</small></p>{% endif %}
+  </div></div></div><div class="col-lg-4"><div class="card h-100"><div class="card-body">
+    <h2 class="h5">{% if row.kind == 'plate' %}识别信息{% else %}事件信息{% endif %}</h2>
+    <dl><dt>设备</dt><dd>{{ row.device_name }}</dd>{% if row.plate %}<dt>车牌</dt><dd>{{ row.plate }}</dd>{% endif %}
+    {% if row.kind != 'plate' %}<dt>状态</dt><dd>{{ row.status_label }}</dd><dt>触发原因</dt><dd>{{ reason|default:'历史记录未保留触发原因。' }}</dd>{% endif %}
+    {% if event.reviewed_at %}<dt>复核</dt><dd>{{ event.reviewed_by|default:'未记录人员' }} · {{ event.reviewed_at|date:'Y-m-d H:i' }}</dd>{% endif %}
+    {% if closed_at %}<dt>结案</dt><dd>{{ event.closed_by|default:'未记录人员' }} · {{ closed_at|date:'Y-m-d H:i' }}</dd>{% endif %}</dl>
+    {% if can_review or can_close %}<form method="post" action="{{ update_url }}" class="d-flex flex-wrap gap-2">{% csrf_token %}
+      {% if can_review %}<button class="btn btn-primary" name="action" value="confirm">确认事件</button><button class="btn btn-outline-secondary" name="action" value="false">标记误报</button>{% endif %}
+      {% if can_close %}<button class="btn btn-success" name="action" value="close">结案</button>{% endif %}
+    </form>{% endif %}
+  </div></div></div></div>
+</section>
+{% endblock %}

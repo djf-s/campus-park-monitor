@@ -1,111 +1,41 @@
-{% extends 'base.html' %}
-{% block title %}事件记录 · 新吴云瞳分析系统{% endblock %}
-
+{% extends "base.html" %}
+{% block title %}事件中心 · 园区值班台{% endblock %}
 {% block content %}
-<section aria-labelledby="history-title">
-    <div class="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-3">
-        <div>
-            <h1 class="h2 fw-bold mb-1" id="history-title">事件记录</h1>
-            <p class="text-muted mb-0">{{ page_obj.paginator.count }} 条事件 · 最新优先</p>
-        </div>
-        {% if not filters.errors %}
-        <a class="btn btn-outline-primary" href="{% url 'export_history_csv' %}{% if filter_query %}?{{ filter_query }}{% endif %}">
-            <i class="bi bi-download me-1" aria-hidden="true"></i> 导出 CSV
-        </a>
-        {% endif %}
-    </div>
-
-    <form method="get" action="{% url 'history' %}" class="card shadow-sm mb-4" aria-label="筛选事件">
-        <div class="card-body">
-            <div class="row g-3">
-                {% for field in filters %}
-                <div class="col-6 col-md-4 col-xl-2">
-                    <label class="form-label small" for="{{ field.id_for_label }}">{{ field.label }}</label>
-                    {{ field }}
-                    {% for error in field.errors %}<div class="small text-danger mt-1">{{ error }}</div>{% endfor %}
-                </div>
-                {% endfor %}
-            </div>
-            <div class="d-flex flex-wrap gap-2 mt-3">
-                <button class="btn btn-primary" type="submit">筛选</button>
-                {% if filter_query %}<a class="btn btn-outline-secondary" href="{% url 'history' %}">清除筛选</a>{% endif %}
-            </div>
-        </div>
-    </form>
-
-    {% if page_obj.object_list %}
-    <div class="card shadow-sm">
-        <div class="table-responsive">
-            <table class="table table-hover align-middle mb-0">
-                <caption class="visually-hidden">车牌识别、头盔违规及告警事件</caption>
-                <thead class="table-light">
-                    <tr>
-                        <th scope="col" class="ps-3">时间</th>
-                        <th scope="col">事件</th>
-                        <th scope="col">来源</th>
-                        <th scope="col">车牌 / 颜色</th>
-                        <th scope="col">抓拍</th>
-                        <th scope="col" class="pe-3">状态</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for event in page_obj %}
-                    <tr>
-                        <td class="ps-3 text-nowrap">
-                            <time datetime="{{ event.occurred_at|date:'c' }}">{{ event.occurred_at|date:'Y-m-d' }}<br><span class="text-muted small">{{ event.occurred_at|date:'H:i:s' }}</span></time>
-                        </td>
-                        <td>
-                            <span class="fw-semibold text-nowrap">{{ event.type_label }}</span>
-                            {% if event.event_message %}<div class="small text-muted text-break">{{ event.event_message }}</div>{% endif %}
-                        </td>
-                        <td>{{ event.device_name|default:'—' }}</td>
-                        <td class="text-nowrap">
-                            {{ event.event_plate|default:'—' }}
-                            {% if event.event_color %}<div class="small text-muted">{{ event.event_color }}</div>{% endif %}
-                        </td>
-                        <td>
-                            {% if event.event_snapshot %}
-                            <a href="{{ media_url }}{{ event.event_snapshot }}" target="_blank" rel="noopener" aria-label="打开抓拍原图">
-                                <img src="{{ media_url }}{{ event.event_snapshot }}" alt="事件抓拍" width="80" height="52" loading="lazy" class="object-fit-cover rounded bg-light">
-                            </a>
-                            {% else %}<span class="text-muted">—</span>{% endif %}
-                        </td>
-                        <td class="pe-3 text-nowrap">
-                            <span class="small{% if event.event_status == 'new' %} text-danger fw-semibold{% endif %}">{{ event.status_label }}</span>
-                            {% if event.event_type != 'alarm' or event.event_status == 'new' %}
-                            <form method="post" action="{% url 'update_event' event.event_type event.event_id %}{% if return_query %}?{{ return_query }}{% endif %}" class="d-flex gap-1 mt-1">
-                                {% csrf_token %}
-                                {% if event.event_type == 'alarm' %}
-                                <button class="btn btn-sm btn-outline-primary" name="status" value="processed" type="submit">标为已处理</button>
-                                {% else %}
-                                    {% if event.event_status != 'confirmed' %}<button class="btn btn-sm btn-outline-primary" name="status" value="confirmed" type="submit">确认</button>{% endif %}
-                                    {% if event.event_status != 'false_positive' %}<button class="btn btn-sm btn-outline-secondary" name="status" value="false_positive" type="submit">误报</button>{% endif %}
-                                {% endif %}
-                            </form>
-                            {% endif %}
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
-    {% elif filters.errors %}
-    <p class="text-center text-muted py-4" role="status">请修正上方筛选条件。</p>
-    {% else %}
-    <div class="card shadow-sm text-center text-muted py-5">
-        <p class="mb-0">{% if filter_query %}没有符合条件的事件。{% else %}暂无事件记录。{% endif %}</p>
-    </div>
-    {% endif %}
-
-    {% if page_obj.has_other_pages %}
-    <nav class="d-flex flex-wrap gap-2 justify-content-between align-items-center mt-3" aria-label="事件分页">
-        <span class="small text-muted">第 {{ page_obj.number }} / {{ page_obj.paginator.num_pages }} 页</span>
-        <div class="d-flex gap-2">
-            {% if page_obj.has_previous %}<a class="btn btn-sm btn-outline-secondary" href="?{% if filter_query %}{{ filter_query }}&amp;{% endif %}page={{ page_obj.previous_page_number }}">上一页</a>{% endif %}
-            {% if page_obj.has_next %}<a class="btn btn-sm btn-outline-secondary" href="?{% if filter_query %}{{ filter_query }}&amp;{% endif %}page={{ page_obj.next_page_number }}">下一页</a>{% endif %}
-        </div>
-    </nav>
-    {% endif %}
+<section class="container-fluid py-3 py-md-4" aria-labelledby="events-title">
+  <header class="mb-3"><h1 class="h3" id="events-title">事件中心</h1><p class="text-muted mb-0">复核现场异常，或按时间和设备查找普通车牌。</p></header>
+  <nav class="nav nav-tabs mb-3" aria-label="事件分类">
+    <a class="nav-link{% if tab == 'pending' %} active{% endif %}" href="?tab=pending"{% if tab == 'pending' %} aria-current="page"{% endif %}>待办</a>
+    <a class="nav-link{% if tab == 'events' %} active{% endif %}" href="?tab=events"{% if tab == 'events' %} aria-current="page"{% endif %}>全部事件</a>
+    <a class="nav-link{% if tab == 'plates' %} active{% endif %}" href="?tab=plates"{% if tab == 'plates' %} aria-current="page"{% endif %}>车牌记录</a>
+  </nav>
+  <form method="get" class="row g-2 align-items-end mb-3">
+    <input type="hidden" name="tab" value="{{ tab }}">
+    {% if tab == 'plates' %}<label class="col-6 col-md-auto">车牌<input class="form-control" name="plate" value="{{ filters.plate }}" placeholder="输入车牌"></label>{% endif %}
+    <label class="col-6 col-md-auto">设备<select class="form-select" name="device"><option value="">全部设备</option>{% for device in devices %}<option value="{{ device.id }}"{% if filters.device == device.id|stringformat:'s' %} selected{% endif %}>{{ device.name }}</option>{% endfor %}</select></label>
+    {% if tab != 'plates' %}<label class="col-6 col-md-auto">事件类型<select class="form-select" name="event_type"><option value="">全部类型</option>{% for value, label in event_types %}<option value="{{ value }}"{% if filters.event_type == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
+    {% if tab == 'events' %}<label class="col-6 col-md-auto">处理状态<select class="form-select" name="status"><option value="">全部状态</option>{% for value, label in statuses %}<option value="{{ value }}"{% if filters.status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
+    <label class="col-6 col-md-auto">起始日期<input class="form-control" type="date" name="start_date" value="{{ filters.start_date }}"></label>
+    <label class="col-6 col-md-auto">结束日期<input class="form-control" type="date" name="end_date" value="{{ filters.end_date }}"></label>
+    <div class="col-auto"><button class="btn btn-primary" type="submit">筛选</button> <a class="btn btn-outline-secondary" href="?tab={{ tab }}">清除</a></div>
+    {% if tab == 'plates' %}<div class="col-auto"><a class="btn btn-outline-secondary" href="{% url 'export_history_csv' %}?{{ query }}">导出 CSV</a></div>{% endif %}
+  </form>
+  <ul class="list-group mb-3">
+    {% for row in items %}
+    <li class="list-group-item p-0"><a class="d-flex align-items-center gap-3 p-3 text-decoration-none text-body" href="{{ row.detail_url }}">
+      <span class="flex-shrink-0 rounded bg-light d-flex align-items-center justify-content-center" style="width:88px;height:56px;overflow:hidden">
+        {% if row.evidence_url %}<img src="{{ row.evidence_url }}" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover">{% else %}<small class="text-muted">无抓拍</small>{% endif %}
+      </span>
+      <span class="flex-grow-1"><strong>{% if tab == 'plates' %}{{ row.plate|default:'未识别车牌' }}{% else %}{{ row.type_label }}{% endif %}</strong>
+        <span class="d-block text-muted small">{{ row.device_name }} · <time datetime="{{ row.event_time|date:'c' }}">{{ row.event_time|date:'m-d H:i:s' }}</time></span>
+      </span>
+      {% if tab != 'plates' %}<span class="badge {% if row.status == 'pending' %}text-bg-warning{% elif row.status == 'confirmed' %}text-bg-primary{% else %}text-bg-secondary{% endif %}">{{ row.status_label }}</span>{% endif %}
+    </a></li>
+    {% empty %}<li class="list-group-item p-4 text-center text-muted">{% if tab == 'pending' %}没有符合条件的待办事件。{% else %}没有符合条件的记录。{% endif %}</li>{% endfor %}
+  </ul>
+  {% if page.paginator.num_pages > 1 %}<nav class="d-flex align-items-center gap-3" aria-label="记录分页">
+    {% if page.has_previous %}<a href="?{{ query }}&page={{ page.previous_page_number }}">上一页</a>{% endif %}
+    <span>第 {{ page.number }} / {{ page.paginator.num_pages }} 页</span>
+    {% if page.has_next %}<a href="?{{ query }}&page={{ page.next_page_number }}">下一页</a>{% endif %}
+  </nav>{% endif %}
 </section>
 {% endblock %}

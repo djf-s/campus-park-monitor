@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}材料分析{% endblock %}
+{% block extra_head %}{{ block.super }}<link rel="stylesheet" href="{% static 'css/material-analysis.css' %}">{% endblock %}
+{% block content %}
+<section class="material-desk" aria-labelledby="material-title">
+  <header class="material-heading"><p class="material-kicker">校园值班台 / 离线工具</p><h1 id="material-title">材料分析</h1><p>上传图片或录像，识别车牌、头盔、行人和车辆。结果仅本人可查看，不写入实时监控、告警或运营记录。</p></header>
+  <section class="material-panel" aria-labelledby="submit-title">
+    <h2 id="submit-title">提交分析</h2>
+    {% if error %}<p class="material-error" role="alert">{{ error }}</p>{% endif %}
+    <form method="post" enctype="multipart/form-data" class="material-form">
+      {% csrf_token %}
+      <label for="material-file">选择一份图片或录像</label>
+      <p id="material-formats">JPG、PNG、WebP、MP4、MOV、AVI、MKV，单份不超过 {{ max_mib }} MiB。</p>
+      <input id="material-file" name="material" type="file" accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.avi,.mkv" aria-describedby="material-formats" required>
+      <button type="submit">提交分析</button>
+    </form>
+  </section>
+  <section class="material-panel" aria-labelledby="history-title">
+    <h2 id="history-title">我的分析任务</h2>
+    <ul class="material-jobs">
+      {% for job in jobs %}<li><a href="{% url 'material_report' job.id %}">{{ job.name }}</a><span>{% if job.kind == 'video' %}录像{% else %}图片{% endif %} · {% if job.state == 'completed' %}已完成{% elif job.state == 'failed' %}失败{% elif job.state == 'running' %}分析中{% else %}排队中{% endif %}</span></li>
+      {% empty %}<li>暂无分析任务。</li>{% endfor %}
+    </ul>
+  </section>
+</section>
+{% endblock %}

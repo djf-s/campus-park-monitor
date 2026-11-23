@@ -17,4 +17,4 @@ def register(request):
 
 @login_required
 def home(request):
-    return render(request, 'users/home.html')
+    return redirect('monitor')
