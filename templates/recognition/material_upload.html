@@ -1,10 +1,10 @@
 {% extends 'base.html' %}
 {% load static %}
-{% block title %}材料分析{% endblock %}
+{% block title %}素材分析{% endblock %}
 {% block extra_head %}{{ block.super }}<link rel="stylesheet" href="{% static 'css/material-analysis.css' %}">{% endblock %}
 {% block content %}
 <section class="material-desk" aria-labelledby="material-title">
-  <header class="material-heading"><p class="material-kicker">校园值班台 / 离线工具</p><h1 id="material-title">材料分析</h1><p>上传图片或录像，识别车牌、头盔、行人和车辆。结果仅本人可查看，不写入实时监控、告警或运营记录。</p></header>
+  <header class="material-heading"><p class="material-kicker">园区值班台 / 离线工具</p><h1 id="material-title">素材分析</h1><p>上传图片或录像，识别车牌、头盔、行人和车辆。结果仅本人可查看，不写入实时监控、告警或运营记录。</p></header>
   <section class="material-panel" aria-labelledby="submit-title">
     <h2 id="submit-title">提交分析</h2>
     {% if error %}<p class="material-error" role="alert">{{ error }}</p>{% endif %}

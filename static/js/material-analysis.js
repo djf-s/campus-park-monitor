@@ -1,4 +1,36 @@
 (() => {
+  const images = document.querySelector('[data-image-compare]');
+  if (images) {
+    const controls = document.querySelector('[data-image-controls]');
+    controls.hidden = false;
+    const buttons = [...controls.querySelectorAll('[data-layer]')];
+    const setLayer = (layer) => {
+      for (const item of images.querySelectorAll('[data-figure]')) item.hidden = item.dataset.figure !== layer;
+      for (const item of buttons) item.setAttribute('aria-pressed', item.dataset.layer === layer);
+    };
+    for (const item of buttons) item.onclick = () => setLayer(item.dataset.layer);
+    setLayer('original');
+  }
+  const video = document.querySelector('[data-material-video]');
+  if (video) {
+    const fallback = () => {
+      document.querySelector('[data-video-fallback]').hidden = false;
+      for (const item of document.querySelectorAll('[data-seek]')) item.disabled = true;
+    };
+    video.addEventListener('error', fallback);
+    video.querySelector('source').addEventListener('error', fallback);
+    const jump = (second) => {
+      if (Number.isFinite(second) && Number.isFinite(video.duration)) {
+        video.currentTime = Math.min(second, video.duration);
+        video.scrollIntoView({block: 'nearest'});
+      }
+    };
+    for (const item of document.querySelectorAll('[data-seek]')) item.onclick = () => {
+      const second = Number(item.dataset.seek);
+      if (video.readyState) jump(second);
+      else video.addEventListener('loadedmetadata', () => jump(second), {once: true});
+    };
+  }
   const panel = document.querySelector('[data-material-status]');
   if (!panel) return;
   const message = panel.querySelector('[data-material-message]');

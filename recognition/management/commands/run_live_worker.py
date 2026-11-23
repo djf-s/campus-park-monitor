@@ -5,10 +5,12 @@ from threading import Event, Thread
 import time
 from uuid import uuid4
 
+from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import close_old_connections
 from django.utils import timezone
 
+from recognition.core.scheduler import CleanupScheduler
 from recognition.event_history import PENDING, record_alarm
 from recognition.live_bridge import LiveBridge, WorkerAlreadyRunning, camera_signature
 from recognition.models import AlarmEvent, EventType, MonitorCamera
@@ -119,7 +121,13 @@ class Command(BaseCommand):
         bridge = LiveBridge()
         try:
             with bridge.owner_lock():
-                self._serve(bridge)
+                scheduler = CleanupScheduler()
+                if settings.LPR_SCHEDULE_CLEANUP:
+                    scheduler.start()
+                try:
+                    self._serve(bridge)
+                finally:
+                    scheduler.stop()
         except WorkerAlreadyRunning as exc:
             raise CommandError('A live worker is already running on this host.') from exc
 

@@ -14,7 +14,7 @@ from pathlib import Path
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ImproperlyConfigured
-from django.http import FileResponse, Http404, JsonResponse
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_protect
@@ -24,9 +24,10 @@ logger = logging.getLogger(__name__)
 IMAGE_TYPES = {'.jpg': 'JPEG', '.jpeg': 'JPEG', '.png': 'PNG', '.webp': 'WEBP'}
 VIDEO_TYPES = {'.mp4', '.avi', '.mov', '.mkv'}
 LABELS = {'plate': '车牌', 'person': '行人', 'vehicle': '车辆',
-          'wearing_helmet': '佩戴头盔', 'no_helmet': '未佩戴头盔', 'unknown': '头盔状态未知'}
+          'wearing_helmet': '佩戴头盔', 'no_helmet': '疑似未戴头盔', 'unknown': '头盔状态未知'}
 ASSET_TYPES = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp'}
 TIMELINE_LIMIT, KEYFRAME_LIMIT = 48, 12
+PREVIEW_TYPES = {'.mp4': 'video/mp4', '.mov': 'video/quicktime'}
 
 
 def storage_root():
@@ -148,7 +149,10 @@ def upload_center(request):
 @require_GET
 def material_report(request, job_id):
     job = owned_job(request.user.pk, job_id)
-    return render(request, 'recognition/material_report.html', {'job': job, 'progress': progress_payload(job)})
+    preview_type = PREVIEW_TYPES.get(Path(job['source']).suffix.lower())
+    return render(request, 'recognition/material_report.html', {
+        'job': job, 'progress': progress_payload(job), 'preview_type': preview_type,
+    })
 
 
 @login_required
@@ -158,12 +162,65 @@ def material_status(request, job_id):
     return JsonResponse(progress_payload(owned_job(request.user.pk, job_id)))
 
 
+def _video_response(request, path, content_type):
+    """Serve a single byte range so the browser can seek without buffering the whole file."""
+    size = path.stat().st_size
+    requested = request.headers.get('Range')
+    if not requested:
+        response = FileResponse(path.open('rb'), content_type=content_type)
+    else:
+        match = re.fullmatch(r'bytes=([0-9]{0,19})-([0-9]{0,19})', requested)
+        start, end = size, size - 1
+        if match:
+            first, last = match.groups()
+            if first:
+                start = int(first)
+                if last:
+                    end = min(end, int(last))
+            elif last and int(last) > 0:
+                start = max(0, size - int(last))
+        if start > end:
+            response = HttpResponse(status=416)
+            response['Content-Range'] = f'bytes */{size}'
+        else:
+            length = end - start + 1
+
+            def chunks():
+                remaining = length
+                with path.open('rb') as stream:
+                    stream.seek(start)
+                    while remaining:
+                        chunk = stream.read(min(remaining, 64 * 1024))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            response = StreamingHttpResponse(chunks(), content_type=content_type, status=206)
+            response['Content-Range'] = f'bytes {start}-{end}/{size}'
+            response['Content-Length'] = str(length)
+    response['Accept-Ranges'] = 'bytes'
+    return response
+
+
 @login_required
 @never_cache
 @require_safe
 def material_asset(request, job_id, asset):
     job = owned_job(request.user.pk, job_id)
     report = job['report'] or {}
+    if asset == 'preview' and job['kind'] == 'video' and job['state'] == 'completed':
+        filename = job['source']
+        media_type = PREVIEW_TYPES.get(Path(filename).suffix.lower())
+        if not media_type:
+            raise Http404('该格式仅提供关键帧。')
+        try:
+            response = _video_response(request, storage_root() / job['id'] / filename, media_type)
+        except FileNotFoundError as exc:
+            raise Http404('未找到素材文件。') from exc
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cross-Origin-Resource-Policy'] = 'same-origin'
+        return response
     if asset == 'original':
         filename, download_name = job['source'], job['name']
         inline = job['kind'] == 'image' and job['state'] == 'completed'
@@ -303,7 +360,8 @@ def _analyze_video(job, folder, cap, detect, cv2):
     frame_count = _positive(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     estimate = max(1, int(frame_count)) if frame_count else None
     frames, position = 0, 0.0
-    timeline, keyframes = [], []
+    timeline, keyframes, flagged = [], [], []
+    previous_flag = False
     timeline_stride = keyframe_stride = 1
     peaks = _counts([])
     next_update = 0
@@ -336,6 +394,12 @@ def _analyze_video(job, folder, cap, detect, cv2):
         seconds = round(position, 2) if fps or stamp is not None else None
         entry = {'frame': frames, 'seconds': seconds, 'counts': _rows(counts),
                  'plates': _plate_texts(detections)}
+        if counts.get('no_helmet'):
+            entry['helmet_alert'] = True
+            if not previous_flag and len(flagged) < 12:
+                # Keep brief suspected hits even when the overview timeline is thinned.
+                flagged.append(entry)
+        previous_flag = bool(counts.get('no_helmet'))
         last = entry, frame, detections
         if (frames - 1) % timeline_stride == 0:
             timeline.append(entry)
@@ -355,12 +419,15 @@ def _analyze_video(job, folder, cap, detect, cv2):
             next_update = now + 0.75
     if not frames:
         raise MaterialError('未能解码任何视频画面。')
+    if estimate and frames + 1 < estimate:
+        raise MaterialError('视频在预计结束位置前停止解码，结果未标为完成。')
     if timeline[-1]['frame'] != frames:
         timeline.append(last[0])
     if keyframes[-1]['frame'] != frames:
         add_keyframe(*last)
     _record_progress(job['id'], frames, estimate, round(position, 2))
-    return {'counts': _rows(peaks), 'timeline': timeline, 'keyframes': keyframes,
+    merged = {entry['frame']: entry for entry in (*timeline, *flagged)}
+    return {'counts': _rows(peaks), 'timeline': [merged[key] for key in sorted(merged)], 'keyframes': keyframes,
             'has_timestamps': bool(fps or position)}
 
 

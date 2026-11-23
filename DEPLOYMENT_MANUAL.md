@@ -26,7 +26,7 @@ MySQL 仍是默认部署选项，配置 `LPR_DB_NAME`、`LPR_DB_USER`、`LPR_DB_
 .\.venv\Scripts\python.exe manage.py run_material_worker
 ```
 
-`LPR_LIVE_RUNTIME_DIR` 指定同一主机上由实时 worker 与 Web 共享的私有目录，默认 `logs/live_runtime`。每个部署只启动一个实时 worker，不要在多台机器分别分析同一批设备。运行时文件含最新画面，不可公开映射。心跳或画面超过 10 秒即不再显示为实时。本地文件仅用于接入调试，不循环当作新现场。系统当前保留抓拍，不提供现场连续录像。
+`LPR_LIVE_RUNTIME_DIR` 指定同一主机上由实时 worker 与 Web 共享的私有目录，默认 `logs/live_runtime`。每个部署只启动一个实时 worker，不要在多台机器分别分析同一批设备。运行时文件含最新画面，不可公开映射。心跳或画面超过 10 秒即不再显示为实时。本地文件仅用于接入调试，不循环当作新现场。系统当前保留抓拍，不提供现场连续录像。每天的保留期清理只由实时 worker 调度；隔离验收可设置 `LPR_SCHEDULE_CLEANUP=0` 禁用。
 
 `MATERIAL_ANALYSIS_ROOT` 指定素材队列、上传文件和报告的独立私有目录，默认项目上级的 `.lpr_material_analysis`。Web 与素材 worker 同时使用此目录；它不得纳入站点、媒体目录或 Git。请为每套部署/验收库分别配置该目录，数据库用户 ID 不能在不同实例间共用队列。保留期清理和系统 ZIP 备份不包含私有素材目录；需要单独制定保留与备份策略。
 

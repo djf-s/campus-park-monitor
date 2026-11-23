@@ -23,20 +23,28 @@
   }
   const labels = { live: '实时', connecting: '连接中', failed: '文件读取失败', offline: '取流中断', ended: '素材已结束', unavailable: '分析服务离线' };
   let loaded = false;
+  let deviceListKey = null;
   function render() {
     if (loaded && !state.cameras.some(c => c.id === state.selected)) {
       state.selected = (state.cameras.find(active) || state.cameras[0])?.id ?? null;
     }
     $('monitor-count').textContent = `${state.cameras.filter(active).length} / ${state.cameras.length} 在线`;
     const wanted = state.mode === 'grid' ? state.cameras : state.cameras.filter(c => c.id === state.selected);
-    devices.replaceChildren(...state.cameras.map(c => {
-      const button = text('button', '', 'device-button');
+    const currentKey = JSON.stringify([state.selected, state.cameras.map(c => [c.id, c.name, c.status])]);
+    if (currentKey !== deviceListKey) {
+      deviceListKey = currentKey;
+      const focusId = devices.contains(document.activeElement) && document.activeElement.dataset.deviceId;
+      devices.replaceChildren(...state.cameras.map(c => {
+      const button = text('button', '', 'monitor-device');
+      button.dataset.deviceId = c.id;
       button.type = 'button';
-      button.setAttribute('aria-pressed', c.id === state.selected);
-      button.append(text('strong', c.name), text('span', labels[c.status] || '未连接'));
+      button.setAttribute('aria-current', c.id === state.selected);
+      button.append(text('strong', c.name), text('span', labels[c.status] || '未连接', 'monitor-device-status'));
       button.onclick = () => { state.selected = c.id; if (state.mode !== 'single') setLayout('single'); else render(); };
       return button;
-    }));
+      }));
+      if (focusId) devices.querySelector(`[data-device-id="${Number(focusId)}"]`)?.focus({preventScroll: true});
+    }
     const ids = new Set(wanted.map(c => c.id));
     for (const [id, card] of cards) if (!ids.has(id)) { card.node.remove(); cards.delete(id); }
     for (const c of wanted) {
@@ -45,12 +53,15 @@
         const node = text('article', '', 'camera-card');
         const image = document.createElement('img');
         image.alt = '设备现场画面';
+        image.hidden = true;
         const title = text('strong', '');
         const status = text('span', '', 'camera-status');
         const empty = text('p', '', 'camera-placeholder');
         const head = text('header', '', 'camera-card-header');
+        const picture = text('div', '', 'camera-picture');
+        picture.append(image, empty);
         head.append(title, status);
-        node.append(head, image, empty);
+        node.append(picture, head);
         card = { node, image, title, status, empty, seq: null, loading: null };
         cards.set(c.id, card);
         grid.append(node);
@@ -102,18 +113,18 @@
   }
   function setLayout(mode) {
     state.mode = mode;
-    grid.dataset.mode = mode;
-    root.querySelectorAll('[data-layout]').forEach(b => b.setAttribute('aria-pressed', b.dataset.layout === mode));
+    grid.dataset.layout = mode;
+    root.querySelectorAll('button[data-layout]').forEach(b => b.setAttribute('aria-pressed', b.dataset.layout === mode));
     render();
   }
   function renderQueue(events) {
     queue.replaceChildren(...(events.length ? events.map(e => {
       const url = localUrl(e.url);
-      const row = text(url ? 'a' : 'article', '', 'queue-item');
+      const row = text(url ? 'a' : 'article', '', 'monitor-incident');
       if (url) row.href = url;
       row.append(text('strong', e.title), text('small', `${e.camera || '未知设备'} · ${e.time || '时间未知'}`));
       return row;
-    }) : [text('p', '暂无待关注事件', 'queue-empty')]));
+    }) : [text('p', '暂无待关注事件', 'monitor-list-empty')]));
   }
   const toggle = (id, attrs) => { const el = $(id); if (el) for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v); };
   const collapse = (hidden) => {
@@ -125,7 +136,7 @@
   $('expand-devices').onclick = () => collapse(false);
   $('toggle-overlay').onclick = () => { state.annotated = !state.annotated; toggle('toggle-overlay', { 'aria-pressed': state.annotated }); render(); };
   $('toggle-fullscreen').onclick = async () => {
-    try { if (document.fullscreenElement) await document.exitFullscreen(); else await grid.requestFullscreen(); } catch { /* Fullscreen is browser-dependent. */ }
+    try { if (document.fullscreenElement) await document.exitFullscreen(); else await grid.closest('.monitor-stage').requestFullscreen(); } catch { /* Fullscreen is browser-dependent. */ }
   };
   let alarm;
   $('toggle-audio').onclick = async () => {
@@ -139,7 +150,7 @@
       if (url) alarm = new Audio(url);
     } catch { /* Sound is supplementary. */ }
   };
-  root.querySelectorAll('[data-layout]').forEach(b => b.onclick = () => setLayout(b.dataset.layout));
+  root.querySelectorAll('button[data-layout]').forEach(b => b.onclick = () => setLayout(b.dataset.layout));
   root.querySelectorAll('button[data-tab]').forEach(b => b.onclick = () => {
     layout.dataset.tab = b.dataset.tab;
     root.querySelectorAll('button[data-tab]').forEach(tab => tab.setAttribute('aria-pressed', tab === b));
@@ -153,7 +164,7 @@
       state.worker = data.worker_online;
       state.cameras = data.cameras;
       $('worker-status').textContent = state.worker ? '分析服务运行中' : '分析服务未连接';
-      $('worker-dot').dataset.state = state.worker ? 'live' : 'offline';
+      $('worker-dot').dataset.state = state.worker ? 'online' : 'error';
       const events = data.events;
       renderQueue(events);
       root.querySelectorAll('[data-pending-count]').forEach(el => { el.textContent = data.pending_count; el.hidden = !data.pending_count; });
@@ -168,7 +179,7 @@
       state.worker = false;
       state.cameras = state.cameras.map(c => ({...c, status: 'unavailable'}));
       $('worker-status').textContent = '连接中断，正在重试';
-      $('worker-dot').dataset.state = 'offline';
+      $('worker-dot').dataset.state = 'error';
       render();
     } finally { setTimeout(poll, document.hidden ? 4500 : 800); }
   }

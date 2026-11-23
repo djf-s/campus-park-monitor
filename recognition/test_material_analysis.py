@@ -74,3 +74,25 @@ class MaterialAnalysisTests(TestCase):
             self.assertEqual(entries[0]['frame'], 1)
             self.assertIsNone(entries[0]['seconds'])
         capture.release.assert_called_once()
+
+
+    def test_completed_video_supports_private_byte_ranges(self):
+        job_id = enqueue(self.owner.pk, SimpleUploadedFile('sample.mp4', b'abcdefghij'))
+        capture = Mock()
+        capture.get.return_value = 0.0
+        capture.read.side_effect = [(True, np.zeros((12, 16, 3), dtype=np.uint8)), (False, None)]
+        with patch('cv2.VideoCapture', return_value=capture):
+            run_worker(once=True, detector=lambda frame: [])
+        self.client.force_login(self.owner)
+        preview = reverse('material_asset', args=[job_id, 'preview'])
+        self.assertContains(self.client.get(reverse('material_report', args=[job_id])), preview)
+        response = self.client.get(preview, HTTP_RANGE='bytes=2-5')
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response['Content-Range'], 'bytes 2-5/10')
+        self.assertEqual(response['Accept-Ranges'], 'bytes')
+        self.assertEqual(b''.join(response.streaming_content), b'cdef')
+        suffix = self.client.get(preview, HTTP_RANGE='bytes=-2')
+        self.assertEqual(b''.join(suffix.streaming_content), b'ij')
+        self.assertEqual(self.client.get(preview, HTTP_RANGE='bytes=100-').status_code, 416)
+        self.client.force_login(self.other)
+        self.assertEqual(self.client.get(preview, HTTP_RANGE='bytes=0-').status_code, 404)

@@ -142,6 +142,7 @@ X_FRAME_OPTIONS = 'SAMEORIGIN'
 # Admin creation secret key
 ADMIN_CREATION_SECRET = os.environ.get('LPR_ADMIN_CREATION_SECRET')
 VIDEO_SPOOL_DIR = os.environ.get('LPR_VIDEO_SPOOL_DIR')
+LPR_SCHEDULE_CLEANUP = os.environ.get('LPR_SCHEDULE_CLEANUP', '1') == '1'
 
 # Logging Configuration
 # Ensure logs directory exists
