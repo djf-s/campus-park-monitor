@@ -1,70 +1,107 @@
 {% extends 'base.html' %}
 {% load static %}
-{% block title %}实时监控 · 园区值班台{% endblock %}
-{% block container_class %}desk-shell{% endblock %}
+
+{% block title %}园区监控 - 新吴云瞳分析系统{% endblock %}
+{% block container_class %}container-fluid px-0{% endblock %}
+{% block container_padding %}p-0{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{% static 'css/monitor.css' %}">{% endblock %}
+{% block footer %}{% endblock %}
+
 {% block content %}
-<main class="monitor" id="monitor" data-status-url="{% url 'monitor_live_api' %}" data-sound-url="{% url 'get_alarm_sounds' %}">
-  <header class="desk-heading monitor-heading">
-    <div>
-      <p class="desk-eyebrow">园区值班</p>
-      <h1>实时监控</h1>
-      <p>先看现场，有异常再核对证据。</p>
-    </div>
-    <div class="monitor-health" aria-live="polite">
-      <span class="health-dot" id="worker-dot" aria-hidden="true"></span>
-      <span id="worker-status">正在检查分析服务</span>
-      <span class="monitor-count" id="monitor-count"></span>
-    </div>
-  </header>
-  <div class="monitor-tabs" aria-label="监控视图">
-    <button type="button" class="desk-button" data-tab="live" aria-pressed="true">现场画面</button>
-    <button type="button" class="desk-button" data-tab="events" aria-pressed="false">待关注<span class="pending-badge" data-pending-count hidden></span></button>
-  </div>
-  <div class="monitor-layout" id="monitor-layout" data-tab="live">
-    <aside class="desk-panel monitor-devices" aria-labelledby="devices-heading">
-      <div class="monitor-panel-head">
-        <h2 id="devices-heading">设备</h2>
-        <button type="button" class="desk-button monitor-fold" id="toggle-devices" aria-expanded="true" aria-controls="device-list"><i class="bi bi-layout-sidebar" aria-hidden="true"></i><span class="visually-hidden">收起设备列表</span></button>
-      </div>
-      <div id="device-list" class="monitor-device-list"></div>
-      {% if user.is_superuser or user.role == 'admin' %}<a class="monitor-manage" href="{% url 'device_list' %}"><i class="bi bi-sliders" aria-hidden="true"></i> 管理设备</a>{% endif %}
-    </aside>
-    <section class="desk-panel monitor-stage" aria-labelledby="stage-heading">
-      <div class="monitor-panel-head">
-        <div class="stage-title">
-          <button type="button" class="desk-button monitor-expand" id="expand-devices" aria-label="展开设备列表"><i class="bi bi-layout-sidebar" aria-hidden="true"></i></button>
-          <h2 id="stage-heading">现场画面</h2>
+<main class="monitor-container" id="monitor" data-panel="{{ selected_panel }}" data-status-url="{% url 'monitor_live_api' %}" data-sound-url="{% url 'get_alarm_sounds' %}">
+    <header class="monitor-toolbar card mb-0" aria-label="监控控制栏">
+        <div class="monitor-controls">
+            <h1 class="input-group-text bg-primary text-white fw-bold mb-0">
+                <i class="bi bi-camera-video-fill me-2" aria-hidden="true"></i>园区全场景监控中心
+            </h1>
+            <div class="btn-group btn-group-sm" role="group" aria-label="画面控制">
+                <button class="btn btn-outline-secondary" type="button" id="toggle-devices" aria-controls="sidebarPane" aria-expanded="true" title="显示或收起设备列表">
+                    <i class="bi bi-layout-sidebar" aria-hidden="true"></i><span class="visually-hidden">设备列表</span>
+                </button>
+                <button class="btn btn-outline-secondary" type="button" id="toggle-fullscreen" title="全屏显示">
+                    <i class="bi bi-arrows-fullscreen" aria-hidden="true"></i><span class="visually-hidden">全屏显示</span>
+                </button>
+                <button class="btn btn-outline-secondary" type="button" id="export-frame" title="导出当前画面" disabled>
+                    <i class="bi bi-download" aria-hidden="true"></i><span class="visually-hidden">导出当前画面</span>
+                </button>
+                <button class="btn btn-outline-secondary active" type="button" id="toggle-overlay" aria-pressed="true" title="显示或隐藏识别标注">
+                    <i class="bi bi-eye-fill" aria-hidden="true"></i> 标注
+                </button>
+            </div>
+            <select class="form-select form-select-sm" id="layoutSelect" aria-label="画面布局">
+                <option value="1">单屏</option>
+                <option value="4" selected>四分屏</option>
+                <option value="9">九分屏</option>
+            </select>
+            <div class="btn-group btn-group-sm" id="grid-pages" hidden>
+                <button class="btn btn-outline-secondary" type="button" id="previous-page" aria-label="上一组画面"><i class="bi bi-chevron-left" aria-hidden="true"></i></button>
+                <button class="btn btn-outline-secondary" type="button" id="next-page" aria-label="下一组画面"><i class="bi bi-chevron-right" aria-hidden="true"></i></button>
+            </div>
+            <button class="btn btn-sm btn-outline-secondary" type="button" id="toggle-audio" aria-pressed="false">
+                <i class="bi bi-volume-mute" aria-hidden="true"></i> <span>提示音关闭</span>
+            </button>
+            <a class="btn btn-sm btn-outline-secondary" href="{% url 'statistics' %}?mode=parking#parking-title">
+                <i class="bi bi-p-square" aria-hidden="true"></i> 车位管理
+            </a>
+            <div class="monitor-health" role="status">
+                <span id="worker-status">正在检查实时识别服务</span>
+                <span id="monitor-count"></span>
+            </div>
         </div>
-        <div class="monitor-actions" id="monitor-actions" hidden>
-          <div class="monitor-layout-buttons" aria-label="画面布局">
-            <button type="button" class="desk-button" data-layout="single" aria-pressed="true">单路</button>
-            <button type="button" class="desk-button" data-layout="grid" aria-pressed="false">网格</button>
-          </div>
-          <button type="button" class="desk-button" id="toggle-overlay" aria-pressed="false">标注</button>
-          <button type="button" class="desk-button monitor-fullscreen" id="toggle-fullscreen"><i class="bi bi-fullscreen" aria-hidden="true"></i><span class="visually-hidden">全屏</span></button>
-        </div>
-      </div>
-      <div class="monitor-empty" id="monitor-empty">
-        <div class="monitor-empty-icon"><i class="bi bi-camera-video" aria-hidden="true"></i></div>
-        <h3 id="monitor-empty-title">正在获取设备</h3>
-        <p id="monitor-empty-text">查看启用中的摄像头和连接状态。</p>
         {% if user.is_superuser or user.role == 'admin' %}
-        <a href="{% url 'device_create' %}" id="add-device" class="btn btn-primary" hidden>接入设备</a>
+        <form class="monitor-source" id="source-form" method="post" action="{% url 'connect_manual_source' %}">
+            {% csrf_token %}
+            <div class="input-group input-group-sm">
+                <input type="text" id="sourceInput" name="source" class="form-control" aria-label="设备地址" placeholder="USB 索引、RTSP / HTTP 地址或服务器视频路径" maxlength="500" required>
+                <button class="btn btn-primary" type="submit"><i class="bi bi-plus-lg" aria-hidden="true"></i> 添加监控源</button>
+                <a class="btn btn-outline-primary" href="{% url 'upload_center' %}"><i class="bi bi-cloud-upload" aria-hidden="true"></i> 上传检测</a>
+            </div>
+            <small id="source-message" role="status" hidden></small>
+        </form>
         {% endif %}
-      </div>
-      <div id="monitor-grid" class="monitor-grid" hidden></div>
-    </section>
-    <aside class="desk-panel monitor-events" aria-labelledby="pending-heading">
-      <div class="monitor-panel-head">
-        <h2 id="pending-heading">待关注 <span class="pending-badge" data-pending-count hidden></span></h2>
-        <button type="button" class="desk-button" id="toggle-audio" aria-pressed="false"><i class="bi bi-volume-mute" aria-hidden="true"></i> <span>静音</span></button>
-      </div>
-      <div class="monitor-queue" id="monitor-queue"><p class="monitor-list-empty">正在加载事件。</p></div>
-      <a class="monitor-manage" href="{% url 'history' %}">查看事件中心 <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
-    </aside>
-  </div>
-  <noscript><p class="text-muted">启用 JavaScript 可查看实时画面。<a href="{% url 'history' %}">前往事件中心</a></p></noscript>
+    </header>
+
+    <div class="monitor-workspace">
+        <section id="videoPane" aria-labelledby="stage-heading">
+            <h2 class="visually-hidden" id="stage-heading">现场画面</h2>
+            <aside id="sidebarPane" aria-labelledby="devices-heading">
+                <h3 class="monitor-pane-heading" id="devices-heading"><i class="bi bi-camera-video me-2" aria-hidden="true"></i>监控设备</h3>
+                <div id="device-list" class="list-group list-group-flush">
+                    <p class="monitor-message mb-0">正在获取设备</p>
+                </div>
+                {% if user.is_superuser or user.role == 'admin' %}
+                <a class="monitor-link" href="{% url 'device_list' %}"><i class="bi bi-sliders me-1" aria-hidden="true"></i> 设备管理</a>
+                {% endif %}
+            </aside>
+            <div id="videoGrid" data-columns="2" aria-label="摄像头画面">
+                <p class="monitor-message">正在获取现场画面</p>
+            </div>
+        </section>
+
+        <aside id="resultPane" aria-labelledby="result-heading">
+            <h2 class="monitor-pane-heading bg-primary" id="result-heading"><i class="bi bi-list-ul me-2" aria-hidden="true"></i>实时识别结果</h2>
+            <div class="monitor-results">
+                <section id="panel-flow" class="monitor-result" aria-labelledby="flow-heading" tabindex="-1">
+                    <h3 id="flow-heading"><i class="bi bi-bar-chart me-2" aria-hidden="true"></i>人流与车流</h3>
+                    <div id="statsPanel"></div>
+                </section>
+                <section id="panel-plates" class="monitor-result" aria-labelledby="plates-heading" tabindex="-1">
+                    <h3 id="plates-heading"><i class="bi bi-car-front me-2" aria-hidden="true"></i>车牌识别</h3>
+                    <div id="plate-results"></div>
+                </section>
+                <section id="panel-helmet" class="monitor-result" aria-labelledby="helmet-heading" tabindex="-1">
+                    <h3 id="helmet-heading"><i class="bi bi-shield-check me-2" aria-hidden="true"></i>头盔检测</h3>
+                    <div id="helmet-results"></div>
+                </section>
+                <section class="monitor-result" aria-labelledby="alarm-heading">
+                    <h3 id="alarm-heading"><i class="bi bi-bell me-2" aria-hidden="true"></i>待关注事件 <span class="badge bg-danger" id="pending-count" hidden></span></h3>
+                    <div id="monitor-queue"></div>
+                    <a class="link-light small" href="{% url 'history' %}">查看事件记录 <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+                </section>
+            </div>
+        </aside>
+    </div>
+    <noscript><p class="px-2 mb-0">启用 JavaScript 可查看实时画面。</p></noscript>
 </main>
 <script defer src="{% static 'js/live-desk.js' %}"></script>
 {% endblock %}
-{% block footer %}{% endblock %}

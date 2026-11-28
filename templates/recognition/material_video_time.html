@@ -1,0 +1,5 @@
+{% if entry.seconds != None %}
+    {% if preview_type %}
+    <button type="button" class="btn btn-link btn-sm p-0" data-seek="{{ entry.seconds|stringformat:'f' }}">{{ entry.seconds }} 秒</button>
+    {% else %}{{ entry.seconds }} 秒{% endif %}
+{% else %}—{% endif %}

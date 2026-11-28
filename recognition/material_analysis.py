@@ -126,7 +126,10 @@ def progress_payload(job):
 @require_http_methods(['GET', 'POST'])
 def upload_center(request):
     error = ''
+    active_kind = 'image'
     if request.method == 'POST':
+        if request.POST.get('material_kind') == 'video':
+            active_kind = 'video'
         uploads = request.FILES.getlist('material')
         if len(uploads) != 1:
             error = '请每次选择一个图片或视频。'
@@ -141,6 +144,7 @@ def upload_center(request):
         jobs = [dict(row) for row in conn.execute('''SELECT id,name,kind,state,created FROM jobs
                                WHERE owner=? ORDER BY created DESC LIMIT 30''', (str(request.user.pk),))]
     return render(request, 'recognition/material_upload.html', {'jobs': jobs, 'error': error,
+                   'active_kind': active_kind,
                    'max_mib': upload_limit() // (1024 * 1024)}, status=400 if error else 200)
 
 
@@ -152,6 +156,7 @@ def material_report(request, job_id):
     preview_type = PREVIEW_TYPES.get(Path(job['source']).suffix.lower())
     return render(request, 'recognition/material_report.html', {
         'job': job, 'progress': progress_payload(job), 'preview_type': preview_type,
+        'active_kind': job['kind'], 'max_mib': upload_limit() // (1024 * 1024),
     })
 
 

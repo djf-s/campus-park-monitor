@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from .event_history import record_alarm, record_helmet
 from .live_bridge import FRESH_SECONDS, LiveBridge, WorkerAlreadyRunning, camera_signature
-from .models import AlarmEvent, EventStatus, EventType, HelmetViolation, MonitorCamera, RecognitionEvent, TrafficFlowStat
+from .models import AlarmEvent, EventStatus, EventType, HelmetViolation, MonitorCamera, ParkingLot, RecognitionEvent, TrafficFlowStat
 
 
 class MonitorWorkflowTests(TestCase):
@@ -40,9 +40,34 @@ class MonitorWorkflowTests(TestCase):
         self.bridge.publish_frame(self.camera.pk, epoch, signature, 'v1', stamp, b'raw', b'annotated')
         self.bridge.publish_state(self.camera.pk, epoch, signature, 'live', captured_at=stamp, version='v1')
 
-    def test_home_opens_monitor(self):
-        self.assertRedirects(self.client.get(reverse('home')), reverse('monitor'))
-        self.assertContains(self.client.get(reverse('monitor')), '现场画面')
+    def test_original_home_links_open_without_switching_recognition(self):
+        home = self.client.get(reverse('home'))
+        self.assertContains(home, '实时监控中心')
+        self.assertContains(home, '数据报表')
+        self.assertContains(home, '综合识别记录')
+        self.assertContains(home, '系统管理')
+        self.assertContains(home, reverse('monitor') + '?panel=plates')
+        self.assertContains(home, reverse('monitor') + '?panel=flow')
+        self.assertContains(home, reverse('monitor') + '?panel=helmet')
+        self.assertContains(home, reverse('statistics') + '?mode=parking')
+        for name, panel in [('monitor_flow', 'flow'), ('monitor_helmet', 'helmet')]:
+            self.assertRedirects(self.client.get(reverse(name)), f"{reverse('monitor')}?panel={panel}")
+        self.assertEqual(self.client.get(reverse('monitor'), {'mode': 'helmet'}).context['selected_panel'], '')
+        self.assertEqual(self.client.get(reverse('monitor'), {'panel': 'helmet'}).context['selected_panel'], 'helmet')
+
+    def test_quick_connect_registers_one_device_without_selecting_recognition(self):
+        url = reverse('connect_manual_source')
+        self.client.force_login(self.operator)
+        self.assertEqual(self.client.post(url, {'source': '5'}, content_type='application/json').status_code, 403)
+        self.client.force_login(self.admin)
+        self.assertEqual(self.client.get(url).status_code, 405)
+        self.assertEqual(self.client.post(url, {'source': 'not-a-source'}, content_type='application/json').status_code, 400)
+        a = self.client.post(url, {'source': '05', 'mode': 'helmet'}, content_type='application/json')
+        b = self.client.post(url, {'source': '5'}, content_type='application/json')
+        self.assertEqual(a.status_code, 200)
+        self.assertEqual(a.json()['camera_id'], b.json()['camera_id'])
+        self.assertEqual(MonitorCamera.objects.get(pk=a.json()['camera_id']).source_type, 'webcam')
+        self.assertFalse(self.bridge.worker())
 
     def test_fresh_frame_is_read_only_for_both_viewers(self):
         self._publish()
@@ -63,6 +88,18 @@ class MonitorWorkflowTests(TestCase):
             self.assertEqual(client.get(snapshot + '?annotated=1').content, b'annotated')
         self.assertFalse(AlarmEvent.objects.exists())
         self.assertFalse(TrafficFlowStat.objects.exists())
+
+    def test_outdoor_camera_links_to_its_lot_without_changing_occupancy(self):
+        lot = ParkingLot.objects.create(name='露天停车场', total_capacity=20, current_count=3)
+        self.camera.parking_lot = lot
+        self.camera.save(update_fields=['parking_lot'])
+        data = self.client.get(reverse('monitor_live_api')).json()
+        camera = next(row for row in data['cameras'] if row['id'] == self.camera.pk)
+        self.assertEqual(camera['parking_name'], lot.name)
+        self.assertIn(f'lot={lot.pk}', camera['parking_url'])
+        self.assertContains(self.client.get(camera['parking_url'].split('#')[0]), lot.name)
+        lot.refresh_from_db()
+        self.assertEqual(lot.current_count, 3)
 
     def test_stale_snapshot_and_prior_epoch_are_not_live(self):
         self._publish(time.time() - FRESH_SECONDS - 1)

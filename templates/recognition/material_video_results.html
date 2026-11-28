@@ -1,0 +1,42 @@
+<section class="card shadow-sm border-0 mb-0" aria-labelledby="video-results-title">
+    <div class="card-header bg-light py-2">
+        <h3 class="h6 small fw-bold mb-0 text-muted" id="video-results-title"><i class="bi bi-list-check me-2"></i>视频识别结果</h3>
+    </div>
+    {% if job.kind == 'video' and job.state == 'completed' %}
+    <div class="card-body bg-white">
+        <h4 class="h6">单帧峰值</h4>
+        <dl class="d-flex flex-wrap gap-3 mb-2 small">
+            {% for row in job.report.counts %}<div><dt>{{ row.label }}</dt><dd class="mb-0">{{ row.count }}</dd></div>{% endfor %}
+        </dl>
+        <p class="small text-muted mb-3">已逐帧分析。峰值按各类目标在单帧中的最高数量计算，时间线和关键帧为抽样结果。</p>
+        <h4 class="h6">识别时间线</h4>
+        {% if not job.report.has_timestamps %}<p class="small text-muted">此视频没有可靠的时间信息，按帧号展示。</p>{% endif %}
+        <div class="table-responsive material-timeline">
+            <table class="table table-sm small">
+                <thead><tr><th scope="col">帧</th><th scope="col">时间</th><th scope="col">检测结果</th><th scope="col">车牌</th></tr></thead>
+                <tbody>
+                    {% for entry in job.report.timeline %}
+                    <tr>
+                        <th scope="row">{{ entry.frame }}</th>
+                        <td>{% include "recognition/material_video_time.html" %}</td>
+                        <td>{% for count in entry.counts %}{% if count.label == '疑似未戴头盔' and entry.helmet_alert %}<strong class="text-danger">{{ count.label }} {{ count.count }}</strong>{% else %}{{ count.label }} {{ count.count }}{% endif %}{% if not forloop.last %} · {% endif %}{% endfor %}</td>
+                        <td>{{ entry.plates|join:"、"|default:"—" }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <h4 class="h6 mt-3">标注关键帧</h4>
+        <div class="row g-2">
+            {% for entry in job.report.keyframes %}
+            <figure class="col-6 col-md-4 mb-0">
+                <a href="{% url 'material_asset' job.id entry.asset %}"><img class="material-keyframe rounded" loading="lazy" src="{% url 'material_asset' job.id entry.asset %}" alt="第 {{ entry.frame }} 帧识别标注"></a>
+                <figcaption class="small mt-1">第 {{ entry.frame }} 帧{% if entry.seconds != None %} · {% include "recognition/material_video_time.html" %}{% endif %}</figcaption>
+            </figure>
+            {% endfor %}
+        </div>
+    </div>
+    {% else %}
+    <p class="list-group-item bg-white text-center text-muted small py-3 mb-0">{% if job.kind == 'video' and job.state == 'failed' %}暂无识别结果{% else %}等待分析数据…{% endif %}</p>
+    {% endif %}
+</section>

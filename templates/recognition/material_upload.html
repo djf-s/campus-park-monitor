@@ -1,27 +1,63 @@
-{% extends 'base.html' %}
+{% extends "base.html" %}
 {% load static %}
-{% block title %}素材分析{% endblock %}
-{% block extra_head %}{{ block.super }}<link rel="stylesheet" href="{% static 'css/material-analysis.css' %}">{% endblock %}
+
+{% block title %}上传检测 - 新吴云瞳分析系统{% endblock %}
+
+{% block extra_head %}
+{{ block.super }}
+<link rel="stylesheet" href="{% static 'css/material-analysis.css' %}">
+<script defer src="{% static 'js/material-analysis.js' %}"></script>
+{% endblock %}
+
 {% block content %}
-<section class="material-desk" aria-labelledby="material-title">
-  <header class="material-heading"><p class="material-kicker">园区值班台 / 离线工具</p><h1 id="material-title">素材分析</h1><p>上传图片或录像，识别车牌、头盔、行人和车辆。结果仅本人可查看，不写入实时监控、告警或运营记录。</p></header>
-  <section class="material-panel" aria-labelledby="submit-title">
-    <h2 id="submit-title">提交分析</h2>
-    {% if error %}<p class="material-error" role="alert">{{ error }}</p>{% endif %}
-    <form method="post" enctype="multipart/form-data" class="material-form">
-      {% csrf_token %}
-      <label for="material-file">选择一份图片或录像</label>
-      <p id="material-formats">JPG、PNG、WebP、MP4、MOV、AVI、MKV，单份不超过 {{ max_mib }} MiB。</p>
-      <input id="material-file" name="material" type="file" accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.avi,.mkv" aria-describedby="material-formats" required>
-      <button type="submit">提交分析</button>
-    </form>
-  </section>
-  <section class="material-panel" aria-labelledby="history-title">
-    <h2 id="history-title">我的分析任务</h2>
-    <ul class="material-jobs">
-      {% for job in jobs %}<li><a href="{% url 'material_report' job.id %}">{{ job.name }}</a><span>{% if job.kind == 'video' %}录像{% else %}图片{% endif %} · {% if job.state == 'completed' %}已完成{% elif job.state == 'failed' %}失败{% elif job.state == 'running' %}分析中{% else %}排队中{% endif %}</span></li>
-      {% empty %}<li>暂无分析任务。</li>{% endfor %}
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4">
+    <div>
+        <h1 class="h4 mb-1"><i class="bi bi-cloud-upload me-2 text-primary"></i>上传检测中心</h1>
+        <p class="text-muted mb-0">上传本地图片或视频，自动识别车牌、头盔、车辆和行人。</p>
+    </div>
+    {% if job %}
+    <a href="{% url 'upload_center' %}"><i class="bi bi-arrow-left me-1"></i>我的分析任务</a>
+    {% endif %}
+</div>
+
+<div class="card shadow-sm border-0">
+    <div class="card-header bg-white border-bottom-0 pt-3 px-3">
+        <ul class="nav nav-tabs card-header-tabs" id="uploadTabs" role="tablist">
+            <li class="nav-item" role="presentation">
+                <button class="nav-link{% if active_kind == 'image' %} active{% endif %} fw-bold" id="image-tab" data-bs-toggle="tab" data-bs-target="#image" type="button" role="tab" aria-controls="image" aria-selected="{% if active_kind == 'image' %}true{% else %}false{% endif %}">
+                    <i class="bi bi-image me-2"></i>图片检测
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link{% if active_kind == 'video' %} active{% endif %} fw-bold" id="video-tab" data-bs-toggle="tab" data-bs-target="#video" type="button" role="tab" aria-controls="video" aria-selected="{% if active_kind == 'video' %}true{% else %}false{% endif %}">
+                    <i class="bi bi-camera-video me-2"></i>视频分析
+                </button>
+            </li>
+        </ul>
+    </div>
+    <div class="card-body p-3 p-md-4 bg-light">
+        <div class="tab-content" id="uploadTabsContent">
+            {% include "recognition/material_workspace.html" with kind="image" %}
+            {% include "recognition/material_workspace.html" with kind="video" %}
+        </div>
+    </div>
+</div>
+
+{% if not job %}
+<section class="card shadow-sm border-0" aria-labelledby="material-jobs-title">
+    <div class="card-header bg-white py-3">
+        <h2 class="h5 mb-0 text-primary" id="material-jobs-title"><i class="bi bi-list-check me-2"></i>我的分析任务</h2>
+    </div>
+    <ul class="list-group list-group-flush">
+        {% for item in jobs %}
+        <li class="list-group-item d-flex flex-wrap justify-content-between gap-2">
+            <a class="text-break" href="{% url 'material_report' item.id %}">{{ item.name }}</a>
+            <span class="text-muted small">{% if item.kind == 'video' %}视频{% else %}图片{% endif %} · {% if item.state == 'completed' %}已完成{% elif item.state == 'failed' %}失败{% elif item.state == 'running' %}分析中{% else %}排队中{% endif %}</span>
+        </li>
+        {% empty %}
+        <li class="list-group-item text-muted small">暂无分析任务。</li>
+        {% endfor %}
     </ul>
-  </section>
 </section>
+{% endif %}
 {% endblock %}

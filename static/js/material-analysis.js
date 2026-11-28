@@ -9,16 +9,19 @@
       for (const item of buttons) item.setAttribute('aria-pressed', item.dataset.layer === layer);
     };
     for (const item of buttons) item.onclick = () => setLayer(item.dataset.layer);
-    setLayer('original');
+    setLayer('annotated');
   }
   const video = document.querySelector('[data-material-video]');
   if (video) {
     const fallback = () => {
+      video.hidden = true;
       document.querySelector('[data-video-fallback]').hidden = false;
       for (const item of document.querySelectorAll('[data-seek]')) item.disabled = true;
     };
     video.addEventListener('error', fallback);
     video.querySelector('source').addEventListener('error', fallback);
+    if (video.error || video.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) fallback();
+    document.getElementById('video-tab').addEventListener('hide.bs.tab', () => video.pause());
     const jump = (second) => {
       if (Number.isFinite(second) && Number.isFinite(video.duration)) {
         video.currentTime = Math.min(second, video.duration);

@@ -1,5 +1,6 @@
 import logging
 import time
+from urllib.parse import urlencode, urlsplit
 from django.conf import settings
 from django.shortcuts import render, redirect, get_object_or_404
 from django.templatetags.static import static
@@ -21,7 +22,7 @@ from .models import AlarmRule, AlarmSound, MonitorCamera, ParkingHistory, Parkin
 from .forms import AlarmRuleForm, MonitorCameraForm
 from .live_bridge import LiveBridge
 from .event_history import pending_count, pending_events
-from .media_paths import get_video_spool_dir, resolve_video_path, safe_delete_uploaded_video
+from .media_paths import VIDEO_SUFFIXES, get_video_spool_dir, resolve_video_path, safe_delete_uploaded_video
 import csv
 import datetime
 import json
@@ -100,13 +101,57 @@ def _video_references():
 @login_required
 @require_GET
 def monitor_view(request):
-    return render(request, 'recognition/monitor.html')
+    # A shortcut can highlight a result panel; never use it as a detector setting.
+    panel = request.GET.get('panel', '')
+    return render(request, 'recognition/monitor.html', {
+        'selected_panel': panel if panel in {'plates', 'flow', 'helmet'} else '',
+    })
 
 
 @login_required
 @require_GET
-def monitor_legacy_redirect(request):
-    return redirect('monitor')
+def monitor_legacy_redirect(request, panel):
+    return redirect(f"{reverse('monitor')}?panel={panel}")
+
+
+@login_required
+@require_http_methods(['POST'])
+def connect_manual_source(request):
+    """Register a source only; all capture is owned by the live worker."""
+    if not is_admin(request.user):
+        return JsonResponse({'status': 'error', 'message': '仅管理员可接入设备。'}, status=403)
+    try:
+        data = json.loads(request.body)
+        source = data['source']
+        if not isinstance(source, str) or not 0 < len(source := source.strip()) <= 500:
+            raise ValueError
+        if source.isascii() and source.isdecimal() and int(source) <= 99:
+            source = str(int(source))
+            source_type, name = 'webcam', f'USB 摄像头 {source}'
+        elif '://' in source:
+            parsed = urlsplit(source)
+            if parsed.scheme not in {'rtsp', 'http', 'https'} or not parsed.hostname:
+                raise ValueError
+            # Reading port also validates its range and representation.
+            parsed.port
+            source_type, name = 'rtsp', '网络视频源'
+        elif Path(source).is_absolute() and Path(source).suffix.lower() in VIDEO_SUFFIXES and Path(source).is_file():
+            source_type, name = 'file', Path(source).name
+        else:
+            raise ValueError
+    except (ValueError, KeyError, TypeError, OSError):
+        return JsonResponse({'status': 'error', 'message': '请输入 USB 索引、RTSP / HTTP 地址或服务器上的视频文件。'}, status=400)
+
+    with transaction.atomic():
+        camera = MonitorCamera.objects.select_for_update().filter(
+            source_type=source_type, source_address=source, is_deleted=False,
+        ).order_by('-is_active', 'pk').first()
+        if camera is None:
+            camera = MonitorCamera.objects.create(name=name[:100], source_type=source_type, source_address=source)
+        elif not camera.is_active:
+            camera.is_active = True
+            camera.save(update_fields=['is_active'])
+    return JsonResponse({'status': 'success', 'camera_id': camera.pk})
 
 
 @login_required
@@ -115,11 +160,18 @@ def monitor_live_api(request):
     bridge = LiveBridge()
     worker = bridge.worker()
     cameras = []
-    for camera in MonitorCamera.objects.filter(is_active=True, is_deleted=False).order_by('name', 'pk'):
+    for camera in MonitorCamera.objects.filter(is_active=True, is_deleted=False).select_related('parking_lot').order_by('name', 'pk'):
         state = bridge.state(camera, worker=worker)
         status = state['status'] if worker else 'unavailable'
         cameras.append({
             'id': camera.pk, 'name': camera.name, 'status': status,
+            'source_type': camera.source_type, 'source_label': camera.get_source_type_display(),
+            'role': camera.role, 'edit_url': reverse('device_edit', args=[camera.pk]) if is_admin(request.user) else '',
+            'parking_name': camera.parking_lot.name if camera.parking_lot_id else '',
+            'parking_url': (f"{reverse('statistics')}?{urlencode({'mode': 'parking', 'lot': camera.parking_lot_id})}#parking-title"
+                            if camera.parking_lot_id else ''),
+            'detections': state.get('detections', []) if status == 'live' else [],
+            'counts': state.get('counts', {}) if status == 'live' else {},
             'frame_url': reverse('video_feed', args=[camera.pk]) if status == 'live' else '',
             'frame_version': state.get('version'),
         })
@@ -130,7 +182,8 @@ def monitor_live_api(request):
     events = [{
         'id': f"{row['kind']}:{row['event_id']}", 'title': row['type_label'],
         'camera': row['device_name'], 'time': display_time(row['event_time']),
-        'url': row['detail_url'],
+        'url': row['detail_url'], 'type': row['business_type'], 'status': row['status_label'],
+        'plate': row['plate'], 'evidence_url': row['evidence_url'],
     } for row in selected]
     response = JsonResponse({'worker_online': bool(worker), 'cameras': cameras, 'events': events,
                              'pending_count': pending_count()})

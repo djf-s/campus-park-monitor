@@ -1,30 +1,246 @@
-{% extends 'base.html' %}
-{% block title %}运营统计 · 园区值班台{% endblock %}
+{% extends "base.html" %}
+{% load static %}
+{% block title %}数据统计 - 新吴云瞳分析系统{% endblock %}
+
 {% block content %}
-<header class="desk-heading mb-3"><div><p class="desk-eyebrow">园区运营</p><h1>运营统计</h1><p>查看停车容量和设备采集的人车流量。</p></div></header>
-<form method="get" class="desk-panel p-3 mb-3 d-flex gap-3 flex-wrap align-items-end">
-  <label>时段<select name="period" class="form-select">{% for key,label in periods.items %}<option value="{{ key }}"{% if key == period %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-  <label>流量设备<select name="device" class="form-select"><option value="">全部设备</option>{% for cam in cameras %}<option value="{{ cam.pk }}"{% if cam.pk == device %} selected{% endif %}>{{ cam.name }}{% if cam.is_deleted %}（已移除）{% endif %}</option>{% endfor %}</select></label>
-  <label>停车场<select name="lot" class="form-select"><option value="">全部停车场</option>{% for lot in lots %}<option value="{{ lot.pk }}"{% if lot.pk == lot_id %} selected{% endif %}>{{ lot.name }}</option>{% endfor %}</select></label>
-  <button type="submit" class="btn btn-primary">应用筛选</button>
-</form>
-<section class="desk-panel p-3 mb-3" aria-labelledby="parking-title">
-  <div class="d-flex flex-wrap justify-content-between gap-2 mb-3"><div><h2 class="h5" id="parking-title">当前停车占用</h2><p class="text-muted mb-0">由出入口计数和人工校准更新，不是逐车位实时识别。</p></div>
-  {% if user.is_superuser or user.role == 'admin' %}<a class="btn btn-sm btn-outline-primary align-self-start" href="{% url 'parking_settings' %}">配置停车场</a>{% endif %}</div>
-  <div class="row g-3">{% for card in parking_cards %}<div class="col-md-6 col-xl-4"><article class="border rounded p-3 h-100">
-    <div class="d-flex align-items-center justify-content-between gap-2"><h3 class="h6 mb-0">{{ card.lot.name }}</h3>{% if user.is_superuser or user.role == 'admin' %}<a href="{% url 'parking_edit' card.lot.pk %}">校准</a>{% endif %}</div>
-    <dl class="d-flex justify-content-between gap-2 my-3"><div><dt>已用</dt><dd class="fs-4 mb-0">{{ card.lot.current_count }}</dd></div><div><dt>可用</dt><dd class="fs-4 mb-0">{{ card.available }}</dd></div><div><dt>容量</dt><dd class="fs-4 mb-0">{{ card.lot.total_capacity }}</dd></div></dl>
-    <p class="small text-muted mb-1">更新：{{ card.lot.updated_at|date:'m-d H:i' }}</p>
-    <p class="small mb-0">{% for gate in card.gates %}<span class="badge bg-light text-dark border">{{ gate.get_role_display }} · {{ gate.name }}{% if not gate.is_active %}（停用）{% endif %}</span> {% empty %}未绑定出入口{% endfor %}</p>
-  </article></div>{% empty %}<p class="text-muted">还没有配置停车场。</p>{% endfor %}</div>
-  {% if parking_cards %}<details class="mt-3"><summary>查看时段内的车位变化</summary><ul class="my-2">{% for item in changes %}<li>{{ item.timestamp|date:'m-d H:i' }} · {{ item.parking_lot.name }} · 已用 {{ item.occupied_count }} / 可用 {{ item.available_count }}</li>{% empty %}<li>所选时段没有车位变化记录。</li>{% endfor %}</ul><a href="{% url 'export_statistics_data' %}?{{ query }}&amp;kind=parking">导出车位记录</a></details>{% endif %}
-</section>
-<section class="desk-panel p-3" aria-labelledby="flow-title">
-  <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3"><div><h2 id="flow-title" class="h5">人流与车流</h2><p class="text-muted mb-0">按单设备去重的轨迹数，跨设备汇总可能重复；不是园区独立人数或进出人数。</p></div><a class="btn btn-sm btn-outline-secondary" href="{% url 'export_statistics_data' %}?{{ query }}&amp;kind=flow">导出流量</a></div>
-  <p class="small text-muted">无分析记录：{{ missing }} 个时段。已有数据不代表整段全覆盖；未分析记为缺测，不记为零。</p>
-  <table class="table table-sm align-middle mb-0"><thead><tr><th scope="col">时段起点</th><th scope="col">行人轨迹</th><th scope="col">车辆轨迹</th></tr></thead><tbody>
-    {% for row in rows %}<tr><th scope="row">{{ row.label }}</th>{% if row.sample %}<td>{{ row.sample.0 }} <meter class="stats-meter" min="0" max="100" value="{{ row.people_bar }}" aria-hidden="true"></meter></td><td>{{ row.sample.1 }} <meter class="stats-meter" min="0" max="100" value="{{ row.vehicle_bar }}" aria-hidden="true"></meter></td>{% else %}<td colspan="2" class="text-muted">— 无分析记录</td>{% endif %}</tr>
-    {% empty %}<tr><td colspan="3">暂无已结束的采样时段。</td></tr>{% endfor %}
-  </tbody></table>
-</section>
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
+    <div>
+        <h4 class="mb-1"><i class="bi bi-bar-chart-line me-2"></i>数据统计</h4>
+        <p class="text-muted mb-0">查看车辆识别、流量统计及车位使用情况</p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'export_statistics_data' %}?kind={{ mode }}&amp;period={{ period }}{% if mode == 'parking' and lot_id %}&amp;lot={{ lot_id }}{% elif mode != 'parking' and device %}&amp;device={{ device }}{% endif %}" class="btn btn-success shadow-sm">
+            <i class="bi bi-file-earmark-excel me-1"></i>导出数据
+        </a>
+        {% if mode == 'parking' and can_manage_parking %}
+        <button type="button" class="btn btn-warning text-dark shadow-sm" data-bs-toggle="modal" data-bs-target="#parkingConfigModal">
+            <i class="bi bi-gear-fill me-1"></i>管理车位
+        </button>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card shadow-sm border-0 mb-4">
+    <div class="card-body py-3">
+        <div class="row g-3 align-items-center">
+            <nav class="col-md-auto" aria-label="报表分类">
+                <div class="btn-group">
+                    <a href="?mode=vehicle&amp;period={{ period }}{% if device %}&amp;device={{ device }}{% endif %}" class="btn {% if mode == 'vehicle' %}btn-primary{% else %}btn-outline-primary{% endif %}"{% if mode == 'vehicle' %} aria-current="page"{% endif %}>
+                        <i class="bi bi-car-front-fill me-1"></i>车辆识别
+                    </a>
+                    <a href="?mode=flow&amp;period={{ period }}{% if device %}&amp;device={{ device }}{% endif %}" class="btn {% if mode == 'flow' %}btn-primary{% else %}btn-outline-primary{% endif %}"{% if mode == 'flow' %} aria-current="page"{% endif %}>
+                        <i class="bi bi-people-fill me-1"></i>流量统计
+                    </a>
+                    <a href="?mode=parking&amp;period={{ period }}{% if lot_id %}&amp;lot={{ lot_id }}{% endif %}" class="btn {% if mode == 'parking' %}btn-primary{% else %}btn-outline-primary{% endif %}"{% if mode == 'parking' %} aria-current="page"{% endif %}>
+                        <i class="bi bi-p-square-fill me-1"></i>车位统计
+                    </a>
+                </div>
+            </nav>
+
+            <div class="col-md-auto ms-auto">
+                <form method="get" class="d-flex gap-2 align-items-center">
+                    <input type="hidden" name="mode" value="{{ mode }}">
+                    <input type="hidden" name="period" value="{{ period }}">
+                    <div class="input-group">
+                        {% if mode == 'parking' %}
+                        <span class="input-group-text bg-light border-end-0"><i class="bi bi-p-square"></i></span>
+                        <select name="lot" aria-label="停车场" class="form-select border-start-0" onchange="this.form.submit()">
+                            <option value="">全部停车场</option>
+                            {% for item in lots %}
+                            <option value="{{ item.pk }}"{% if item.pk == lot_id %} selected{% endif %}>{{ item.name }}</option>
+                            {% endfor %}
+                        </select>
+                        {% else %}
+                        <span class="input-group-text bg-light border-end-0"><i class="bi bi-camera-video"></i></span>
+                        <select name="device" aria-label="监控设备" class="form-select border-start-0" onchange="this.form.submit()">
+                            <option value="">所有监控设备</option>
+                            {% for cam in cameras %}
+                            <option value="{{ cam.pk }}"{% if cam.pk == device %} selected{% endif %}>{{ cam.name }}{% if cam.is_deleted %}（已移除）{% endif %}</option>
+                            {% endfor %}
+                        </select>
+                        {% endif %}
+                    </div>
+                    <noscript><button type="submit" class="btn btn-primary">筛选</button></noscript>
+                </form>
+            </div>
+
+            <nav class="col-md-auto" aria-label="统计时段">
+                <div class="btn-group">
+                    {% for key, label in periods.items %}
+                    <a href="?mode={{ mode }}&amp;period={{ key }}{% if mode == 'parking' and lot_id %}&amp;lot={{ lot_id }}{% elif mode != 'parking' and device %}&amp;device={{ device }}{% endif %}" class="btn {% if key == period %}btn-secondary{% else %}btn-outline-secondary{% endif %}"{% if key == period %} aria-current="page"{% endif %}>{{ label }}</a>
+                    {% endfor %}
+                </div>
+            </nav>
+        </div>
+    </div>
+</div>
+
+{% if mode == 'vehicle' %}
+<div class="row g-4 mb-4">
+    <div class="col-md-8">
+        <div class="card h-100 shadow-sm border-0">
+            <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 text-primary"><i class="bi bi-graph-up me-2"></i>识别趋势分析</h5>
+                <button type="button" class="btn btn-sm btn-outline-secondary rounded-circle" data-download-chart="dailyChart" title="下载识别趋势" aria-label="下载识别趋势"><i class="bi bi-download"></i></button>
+            </div>
+            <div class="card-body">
+                <canvas id="dailyChart" role="img" aria-label="各时段车牌识别记录数"></canvas>
+                {% if not vehicle_count %}<p class="text-muted mb-0">所选时段没有现场车牌记录。</p>{% endif %}
+                <p class="small text-muted mb-0">按已保存的车牌识别记录计数，同一车辆可能有多条记录。</p>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="card h-100 shadow-sm border-0">
+            <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 text-primary"><i class="bi bi-pie-chart-fill me-2"></i>车辆颜色分布</h5>
+                <button type="button" class="btn btn-sm btn-outline-secondary rounded-circle" data-download-chart="colorChart" title="下载车辆颜色分布" aria-label="下载车辆颜色分布"><i class="bi bi-download"></i></button>
+            </div>
+            <div class="card-body">
+                <canvas id="colorChart" role="img" aria-label="车牌识别记录中的车辆颜色分布"></canvas>
+                {% if not vehicle_count %}<p class="text-muted mb-0">暂无颜色记录。</p>{% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+<div class="card shadow-sm border-0 mb-4">
+    <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 text-primary"><i class="bi bi-bar-chart-fill me-2"></i>车牌属地分布 (Top 10)</h5>
+        <button type="button" class="btn btn-sm btn-outline-secondary rounded-circle" data-download-chart="plateChart" title="下载车牌属地分布" aria-label="下载车牌属地分布"><i class="bi bi-download"></i></button>
+    </div>
+    <div class="card-body">
+        <canvas id="plateChart" height="100" role="img" aria-label="车牌省级简称记录数前十"></canvas>
+        {% if not charts.plateChart.labels %}<p class="text-muted mb-0">暂无可归类的车牌简称。</p>{% endif %}
+        <p class="small text-muted mb-0">按已识别车牌的省级简称统计。</p>
+    </div>
+</div>
+
+{% elif mode == 'flow' %}
+<div class="card shadow-sm border-0 mb-4">
+    <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 text-primary"><i class="bi bi-graph-up-arrow me-2"></i>流量趋势 (人流 vs 车流)</h5>
+        <button type="button" class="btn btn-sm btn-outline-secondary rounded-circle" data-download-chart="flowChart" title="下载流量趋势" aria-label="下载流量趋势"><i class="bi bi-download"></i></button>
+    </div>
+    <div class="card-body">
+        <canvas id="flowChart" height="120" role="img" aria-label="各时段行人和车辆轨迹数"></canvas>
+        <p class="small text-muted mt-2 mb-1">单设备按轨迹计数，跨设备汇总可能重复。已有记录的时段可能只覆盖部分时间。</p>
+        <p class="small text-muted">无分析记录：{{ missing }} 个时段，图上留空。</p>
+        <details>
+            <summary>查看时段明细</summary>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                    <thead><tr><th scope="col">时段起点</th><th scope="col">行人轨迹</th><th scope="col">车辆轨迹</th></tr></thead>
+                    <tbody>
+                        {% for row in rows %}
+                        <tr><th scope="row">{{ row.label }}</th>{% if row.sample %}<td>{{ row.sample.0 }}</td><td>{{ row.sample.1 }}</td>{% else %}<td colspan="2" class="text-muted">— 无分析记录</td>{% endif %}</tr>
+                        {% empty %}<tr><td colspan="3">暂无采样时段。</td></tr>{% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </details>
+    </div>
+</div>
+
+{% else %}
+<div class="row g-4 mb-4">
+    <div class="col-md-8">
+        <div class="card h-100 shadow-sm border-0">
+            <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 text-primary"><i class="bi bi-p-square me-2"></i>车位占用趋势 (平均值)</h5>
+                <button type="button" class="btn btn-sm btn-outline-secondary rounded-circle" data-download-chart="parkingTrendChart" title="下载车位占用趋势" aria-label="下载车位占用趋势"><i class="bi bi-download"></i></button>
+            </div>
+            <div class="card-body">
+                <canvas id="parkingTrendChart" role="img" aria-label="车位变动记录中的平均已用与剩余车位"></canvas>
+                {% if not parking_sampled %}<p class="text-muted mb-0">所选时段没有车位变化记录。</p>{% endif %}
+                <p class="small text-muted mb-0">按时段内的车位变动记录取平均，无记录的时段留空。选择停车场可查看单场趋势。</p>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="card h-100 shadow-sm border-0">
+            <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 text-primary" id="parking-title"><i class="bi bi-pie-chart me-2"></i>当前车位状态</h5>
+                <button type="button" class="btn btn-sm btn-outline-secondary rounded-circle" data-download-chart="parkingDistChart" title="下载当前车位状态" aria-label="下载当前车位状态"><i class="bi bi-download"></i></button>
+            </div>
+            <div class="card-body">
+                <canvas id="parkingDistChart" role="img" aria-label="当前已占用与剩余车位"></canvas>
+                {% if parking_cards %}<p class="small text-muted mb-0">占用数由出入口计数和人工校准更新。</p>{% else %}<p class="text-muted mb-0">还没有配置停车场。</p>{% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% if parking_cards %}
+<div class="card shadow-sm border-0 mb-4">
+    <div class="card-header bg-white py-3">
+        <h5 class="mb-0 text-primary"><i class="bi bi-p-square-fill me-2"></i>停车场区域</h5>
+    </div>
+    <div class="card-body">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle">
+                <thead><tr><th scope="col">名称</th><th scope="col">总容量</th><th scope="col">当前占用</th><th scope="col">剩余车位</th><th scope="col">出入口</th><th scope="col">更新时间</th></tr></thead>
+                <tbody>
+                    {% for card in parking_cards %}
+                    <tr>
+                        <th scope="row">{{ card.lot.name }}</th>
+                        <td>{{ card.lot.total_capacity }}</td>
+                        <td>{{ card.lot.current_count }}</td>
+                        <td>{{ card.available }}</td>
+                        <td>
+                            {% for gate in card.gates %}
+                            <span class="badge bg-light text-dark border">{{ gate.get_role_display }} · {{ gate.name }}{% if not gate.is_active %}（停用）{% endif %}</span>
+                            {% empty %}<span class="text-muted">未绑定出入口</span>{% endfor %}
+                        </td>
+                        <td>{{ card.lot.updated_at|date:'m-d H:i' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <details>
+            <summary>查看时段内的车位变化</summary>
+            <ul class="my-2">
+                {% for item in changes %}
+                <li>{{ item.timestamp|date:'m-d H:i' }} · {{ item.parking_lot.name }} · 已用 {{ item.occupied_count }} / 可用 {{ item.available_count }}</li>
+                {% empty %}<li>所选时段没有车位变化记录。</li>{% endfor %}
+            </ul>
+        </details>
+    </div>
+</div>
+{% endif %}
+{% if can_manage_parking %}
+<div class="modal fade" id="parkingConfigModal" tabindex="-1" aria-labelledby="parkingConfigTitle">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content border-0 shadow">
+            <div class="modal-header bg-light">
+                <h5 class="modal-title" id="parkingConfigTitle"><i class="bi bi-p-square-fill me-2 text-primary"></i>停车场区域管理</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <a class="btn btn-sm btn-primary mb-3" href="{% url 'parking_settings' %}"><i class="bi bi-plus-lg me-1"></i>新增区域</a>
+                <div class="table-responsive">
+                    <table class="table table-hover table-striped align-middle">
+                        <thead class="table-light"><tr><th scope="col">名称</th><th scope="col">总容量</th><th scope="col">当前占用</th><th scope="col">剩余车位</th><th scope="col">操作</th></tr></thead>
+                        <tbody>
+                            {% for item in lots %}
+                            <tr>
+                                <th scope="row">{{ item.name }}</th>
+                                <td>{{ item.total_capacity }}</td>
+                                <td>{{ item.current_count }}</td>
+                                <td>{{ item.available }}</td>
+                                <td><a class="btn btn-sm btn-outline-primary" href="{% url 'parking_edit' item.pk %}">校准与绑定</a></td>
+                            </tr>
+                            {% empty %}<tr><td colspan="5" class="text-muted">还没有配置停车场。</td></tr>{% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+{% endif %}
+
+{{ charts|json_script:"statistics-data" }}
+<script src="{% static 'js/chart.js' %}"></script>
+<script src="{% static 'js/statistics-charts.js' %}"></script>
 {% endblock %}

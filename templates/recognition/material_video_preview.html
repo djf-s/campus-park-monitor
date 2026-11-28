@@ -1,0 +1,15 @@
+<div class="w-100">
+    {% if preview_type %}
+    <video class="material-video" controls playsinline preload="metadata" data-material-video aria-label="原始视频">
+        <source src="{% url 'material_asset' job.id 'preview' %}" type="{{ preview_type }}">
+    </video>
+    {% endif %}
+    <div data-video-fallback{% if preview_type %} hidden{% endif %}>
+        {% with entry=job.report.keyframes.0 %}
+        {% if entry %}
+        <a href="{% url 'material_asset' job.id entry.asset %}"><img class="material-image" src="{% url 'material_asset' job.id entry.asset %}" alt="第 {{ entry.frame }} 帧识别标注"></a>
+        {% endif %}
+        {% endwith %}
+        <p class="small text-center p-2 mb-0">{% if preview_type %}浏览器无法播放此编码{% else %}此格式不提供网页播放{% endif %}，可查看下方标注关键帧。</p>
+    </div>
+</div>

@@ -12,13 +12,37 @@ from django.utils import timezone
 
 from recognition.core.scheduler import CleanupScheduler
 from recognition.event_history import PENDING, record_alarm
-from recognition.live_bridge import LiveBridge, WorkerAlreadyRunning, camera_signature
+from recognition.live_bridge import FRESH_SECONDS, LiveBridge, WorkerAlreadyRunning, camera_signature
 from recognition.models import AlarmEvent, EventType, MonitorCamera
 
 
 logger = logging.getLogger(__name__)
 TERMINAL = {'ended', 'failed'}
 RETRY_SECONDS = 4
+
+
+def _live_results(processor, *, async_analysis, now):
+    detections = []
+    emitted = {'plate': 0, 'helmet': 0}
+    for detection in processor.last_detections:
+        kind = detection['kind']
+        if kind not in emitted or emitted[kind] >= 12:
+            continue
+        if async_analysis and not 0 <= now - detection['timestamp'] <= FRESH_SECONDS:
+            continue
+        confidence = detection['confidence']
+        detections.append({
+            'kind': kind, 'label': str(detection['label'])[:32],
+            'confidence': float(confidence) if confidence is not None and 0 <= confidence <= 1 else None,
+        })
+        emitted[kind] += 1
+
+    counts = {}
+    analyzed_at = processor.flow_analyzed_at
+    if analyzed_at is not None and 0 <= time.time() - analyzed_at <= FRESH_SECONDS:
+        stats = processor.session_flow_stats.copy()
+        counts = {'person': stats['person'], 'vehicle': stats['vehicle']}
+    return {'detections': detections, 'counts': counts}
 
 
 @dataclass
@@ -58,6 +82,7 @@ class CameraJob:
                 version = uuid4().hex
                 last_publish = float('-inf')
                 frame_seq = 0
+                c = self.camera
 
                 def publish_frame(raw, annotated, captured_at):
                     nonlocal last_publish, frame_seq, offline_reported
@@ -76,14 +101,16 @@ class CameraJob:
                         self.camera.pk, self.epoch, self.signature, frame_version, captured_at,
                         raw_jpeg.tobytes(), annotated_jpeg.tobytes(),
                     )
-                    self.publish_state('live', version=frame_version, captured_at=captured_at)
+                    results = _live_results(
+                        self.processor, async_analysis=c.run_mode == 'play_first' and c.source_type != 'file', now=now,
+                    )
+                    self.publish_state('live', version=frame_version, captured_at=captured_at, **results)
                     offline_reported = False
 
                 try:
                     self.publish_state('connecting')
                     close_old_connections()
                     self.processor = VideoProcessor(self.camera.source_address, camera_id=self.camera.pk)
-                    c = self.camera
                     self.processor.update_params(
                         brightness=c.brightness, contrast=c.contrast, saturation=c.saturation, sharpness=c.sharpness,
                         roi=tuple(map(int, c.roi_area.split(','))) if c.roi_area else None,

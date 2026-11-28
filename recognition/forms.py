@@ -5,6 +5,8 @@ class MonitorCameraForm(forms.ModelForm):
     class Meta:
         model = MonitorCamera
         fields = ['name', 'source_type', 'source_address', 'run_mode', 'parking_lot', 'role', 'is_active', 'brightness', 'contrast', 'saturation', 'sharpness', 'target_fps', 'roi_area']
+        labels = {'run_mode': '播放与分析优先级'}
+        help_texts = {'run_mode': '只影响播放流畅度和分析速度，车牌、头盔和人车检测始终同时开启。'}
         widgets = {
             'source_address': forms.TextInput(attrs={'placeholder': '例如：rtsp://admin:password@192.168.1.10:554/...'}),
             'roi_area': forms.TextInput(attrs={'placeholder': 'x,y,w,h (例如: 100,100,640,480)'}),

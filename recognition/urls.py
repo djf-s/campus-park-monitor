@@ -4,8 +4,9 @@ from . import event_history, operations_statistics, views
 
 urlpatterns = [
     path('monitor/', views.monitor_view, name='monitor'),
-    path('monitor/flow/', views.monitor_legacy_redirect, name='monitor_flow'),
-    path('monitor/helmet/', views.monitor_legacy_redirect, name='monitor_helmet'),
+    path('monitor/flow/', views.monitor_legacy_redirect, {'panel': 'flow'}, name='monitor_flow'),
+    path('monitor/helmet/', views.monitor_legacy_redirect, {'panel': 'helmet'}, name='monitor_helmet'),
+    path('api/connect_source/', views.connect_manual_source, name='connect_manual_source'),
     path('video_feed/<int:camera_id>/', views.video_feed, name='video_feed'),
     path('api/monitor/live/', views.monitor_live_api, name='monitor_live_api'),
     path('devices/<int:pk>/active/', views.device_active, name='device_active'),
