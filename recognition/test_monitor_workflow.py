@@ -40,9 +40,10 @@ class MonitorWorkflowTests(TestCase):
         self.bridge.publish_frame(self.camera.pk, epoch, signature, 'v1', stamp, b'raw', b'annotated')
         self.bridge.publish_state(self.camera.pk, epoch, signature, 'live', captured_at=stamp, version='v1')
 
-    def test_original_home_links_open_without_switching_recognition(self):
-        home = self.client.get(reverse('home'))
-        self.assertContains(home, '实时监控中心')
+    def test_home_redirects_to_live_monitor_with_existing_module_links(self):
+        home = self.client.get(reverse('home'), follow=True)
+        self.assertRedirects(home, reverse('monitor'))
+        self.assertNotContains(home, '欢迎回来')
         self.assertContains(home, '数据报表')
         self.assertContains(home, '综合识别记录')
         self.assertContains(home, '系统管理')

@@ -2,7 +2,6 @@ from django.shortcuts import render, redirect
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from .forms import CustomUserCreationForm
-from recognition.live_bridge import LiveBridge
 
 def register(request):
     if request.method == 'POST':
@@ -18,4 +17,4 @@ def register(request):
 
 @login_required
 def home(request):
-    return render(request, 'users/home.html', {'live_worker_running': bool(LiveBridge().worker())})
+    return redirect('monitor')
