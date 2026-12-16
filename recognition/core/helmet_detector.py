@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from .iou_tracker import distinct_vehicles
 from .model_loader import CORE_DIR, load_legacy_detector
 from .utils.datasets import letterbox
 from .utils.general import non_max_suppression, scale_coords
@@ -30,11 +31,11 @@ def detect_coco_objects(model, device, image, img_size, confidence, iou, classes
     if not len(det):
         return []
     det[:, :4] = scale_coords(img.shape[2:], det[:, :4], image.shape).round()
-    return [
+    return distinct_vehicles([
         {'box': [int(x1), int(y1), int(x2), int(y2)], 'confidence': float(score), 'class_id': int(cls)}
         for x1, y1, x2, y2, score, cls in det.tolist()
         if x2 > x1 and y2 > y1
-    ]
+    ])
 
 
 class HelmetDetector:
@@ -113,7 +114,7 @@ class HelmetDetector:
         ]
         bikes = [
             {'bbox': obj['box'], 'conf': obj['confidence']}
-            for obj in objects if obj['class_id'] in (1, 3) and obj['confidence'] >= self.bike_confidence
+            for obj in objects if obj['class_id'] in (1, 3) and obj['confidence'] >= 0.25
         ]
         if not persons or not bikes:
             return []
@@ -127,18 +128,6 @@ class HelmetDetector:
         helmets = sorted(helmets, key=lambda x: x['conf'], reverse=True)
 
         for person in persons[:10]:
-            bike = None
-            for i, b in enumerate(bikes):
-                if i in used_bike_idx:
-                    continue
-                if b['conf'] < self.bike_confidence:
-                    continue
-                # Relaxed matching: Intersection > 0 instead of center containment
-                if self._bboxes_intersect(person['bbox'], b['bbox']):
-                    bike = b
-                    used_bike_idx.add(i)
-                    break
-
             helmet = None
             for hel in helmets:
                 # Check for helmet overlap with person's upper body/head area
@@ -148,27 +137,17 @@ class HelmetDetector:
                     helmet = hel
                     break
             
-            # Logic Update:
-            # 1. If Bike found -> Use existing logic (Person + Bike association)
-            # 2. If Bike NOT found -> Check if Person has a clear Helmet detection (wearing or not)
-            #    This catches cases where the bike is occluded (e.g. windshields) but the person/helmet is clear.
-            
-            if bike is None:
-                # STRICT MODE (User Request): 
-                # Only detect if BOTH Person and Bike are present.
-                # If no bike is found, ignore this person completely.
+            # Strong bike detections take priority. The shared video detector
+            # also supplies weaker boxes down to 0.25 for partially hidden bikes.
+            for i, bike in enumerate(bikes):
+                if i in used_bike_idx or not self._bboxes_intersect(person['bbox'], bike['bbox']):
+                    continue
+                if bike['conf'] < self.bike_confidence and not self._supports_weak_bike(person, bike, helmet):
+                    continue
+                used_bike_idx.add(i)
+                break
+            else:
                 continue
-                
-                # Previous Fallback Logic (Disabled):
-                # if helmet is None:
-                #    continue 
-                # ...
-                # results.append(...)
-                # continue
-
-            # Original Logic for when Bike is found
-            # ... re-check helmet specifically for 'wearing_helmet' preference if needed, 
-            # but we already found the best matching helmet above.
             
             if helmet is not None:
                 if helmet['status'] == 'wearing_helmet':
@@ -205,6 +184,25 @@ class HelmetDetector:
                 results.append({'box': list(bbox), 'status': 'unknown', 'score': score})
 
         return results
+
+    def _supports_weak_bike(self, person, bike, helmet):
+        """Require a clear head and a bike centered under the rider's torso."""
+        if person['conf'] < 0.60 or helmet is None:
+            return False
+        threshold = 0.50 if helmet['status'] == 'wearing_helmet' else 0.45
+        if helmet['conf'] <= threshold:
+            return False
+        x1, y1, x2, y2 = person['bbox']
+        hx, hy = self._bbox_center(helmet['bbox'])
+        bx1, by1, bx2, by2 = bike['bbox']
+        cx, cy = self._bbox_center(person['bbox'])
+        return (
+            abs(hx - cx) <= (x2 - x1) * 0.25
+            and hy <= y1 + (y2 - y1) * 0.25
+            and bx1 < cx < bx2
+            and cy <= (by1 + by2) / 2 <= y2
+            and by1 <= cy < y2 <= by2
+        )
 
     def _detect_with_helmet(self, image_bgr):
         device = 0 if self.cuda else 'cpu'

@@ -9,6 +9,8 @@
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# 可选，首次安装俯视车辆检测权重，本机已安装时只校验摘要
+.\.venv\Scripts\python.exe tools/install_aerial.py
 
 $env:LPR_DB_ENGINE = 'sqlite'
 $env:LPR_DB_PATH = Join-Path (Get-Location) 'db.sqlite3'
@@ -40,4 +42,10 @@ MySQL 仍是默认部署选项，配置 `LPR_DB_NAME`、`LPR_DB_USER`、`LPR_DB_
 
 ## 识别边界
 
-本轮保留原有本地模型。既有抽帧对比中，候选 YOLO11n 通用检测更快，但两张骑行样本的人体检出框少于现有模型，且停车俯视仍漏检；缺少逐目标标注，不能据此宣称准确率提升。另需用安装现场的机位、照明和进出流复核。当前不承诺逐车位识别、无误 OCR 或全园区跨设备轨迹去重。
+车牌检测权重同时返回单层车牌、双层车牌和整车。上传和实时共用车牌裁剪、号码格式校验。整车框仅用于车辆定位或出入口越线，不送入号码识别。支持的车牌格式沿用现有 7 至 8 位校验，部分特殊号牌可能无法显示。头盔状态不明不触发未戴告警。人车跟踪会抑制高度重合的跨车型重复框，轨迹连续缺失超过两帧后不从旧位置推断越线。
+
+### 露天停车场
+
+通用检测没有目标或仅有小型车辆框时，自动尝试本地俯视模型。俯视框足够时在画面中显示车辆数和轮廓。它包括道路上的车辆，不能解释为已用车位，也不累计到人车轨迹或进出计数。上传报告的车辆数仍按画面计算。遮挡、阴影、空车位标线、机位缩放都会影响识别。切换机位前请在实际画面中人工抽检。
+
+[Ultralytics YOLO11n-OBB](https://huggingface.co/Ultralytics/YOLO11) 的模型卡标明 AGPL-3.0。权重来自 [ultralytics/assets v8.3.0](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-obb.pt)，文件名和 SHA-256 固定在 `recognition/core/aerial.py`。安装脚本仅下载权重，不发送素材。离线安装可把经校验的权重放到 `recognition/core/weights/yolo11n-obb.pt`，然后重启两个识别进程。缺少权重、校验失败或模型异常时记录日志并保留基础检测，不自动联网补装。

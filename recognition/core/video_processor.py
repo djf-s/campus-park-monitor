@@ -8,7 +8,6 @@ import numpy as np
 import os
 import time
 import re
-import random
 import threading
 import queue
 from django.utils import timezone
@@ -25,13 +24,12 @@ except Exception:
     _PIL_AVAILABLE = False
 
 from .model_loader import CORE_DIR, ModelLoader
-from .utils.general import non_max_suppression_face, scale_coords
-from .utils.datasets import letterbox
-from .plate_recognition.plate_rec import get_plate_result
+from .aerial import draw_aerial
+from .plate_detection import detect_regions, read_plate
 from .plate_recognition.color_rec import plate_color_rec
 from .car_recognition.car_rec import get_color_and_score
 from .helmet_detector import detect_coco_objects
-from .iou_tracker import IoUTracker
+from .iou_tracker import IoUTracker, VEHICLE_TYPES as FLOW_VEHICLE_TYPES, calculate_iou
 from recognition.event_history import record_alarm, record_helmet
 
 # DeepSort imports
@@ -40,29 +38,7 @@ from .deep_sort_pytorch.deep_sort import DeepSort
 
 
 logger = logging.getLogger(__name__)
-FLOW_VEHICLE_TYPES = {2: 'car', 5: 'bus', 7: 'truck'}
 
-def calculate_iou(box1, box2):
-    """
-    计算两个矩形框的 IoU (Intersection over Union)
-    box: [x1, y1, x2, y2]
-    """
-    x1 = max(box1[0], box2[0])
-    y1 = max(box1[1], box2[1])
-    x2 = min(box1[2], box2[2])
-    y2 = min(box1[3], box2[3])
-
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-    
-    area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
-    area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
-    
-    union = area1 + area2 - intersection
-    
-    if union <= 0:
-        return 0
-    
-    return intersection / union
 
 class VideoProcessor:
     def __init__(self, source_address=None, camera_id=None):
@@ -136,7 +112,8 @@ class VideoProcessor:
         
         # Line Crossing Counting State
         # Format: { track_id: { line_idx: 'big' or 'small' } }
-        self.track_side_status = {} 
+        self.track_side_status = {}
+        self.flow_frame_number = 0
         # Counters for line crossing
         # List of dicts: [{'up': 0, 'down': 0}, ...]
         self.line_counts = []
@@ -151,7 +128,6 @@ class VideoProcessor:
             'types': {}
         }
         
-        self.img_size = 640
         self.conf_thres = 0.25 # Lowered from 0.45 to 0.25 to improve recall
         self.iou_thres = 0.5
         overlay_cfg = getattr(settings, 'LPR_OVERLAY', {})
@@ -161,7 +137,6 @@ class VideoProcessor:
         
         # 缓存机制：记录上一次识别到的车牌和时间 {plate_no: timestamp}
         self.last_seen_plates = {}
-        self.parking_session_tracker = {}
         self.parking_box_tracks = {}
         self.parking_box_track_next_id = 1
         self.parking_box_iou_threshold = 0.25
@@ -171,22 +146,8 @@ class VideoProcessor:
         self.parking_count_line_rel_y = 0.5
         self.parking_count_cooldown_seconds = 2.0
         self.parking_last_count_time = {}
-        # --- Parking Track State Machine ---
-        # { track_id: {
-        #     'state': 'entering' | 'present' | 'counted' | 'exiting',
-        #     'first_seen': timestamp,
-        #     'last_seen': timestamp,
-        #     'count_trigger_time': timestamp, # When it was counted
-        #     'role_at_trigger': 'entry' | 'exit', # Which gate triggered it
-        #     'entry_vector': (dx, dy), # Direction when entered
-        #     'is_rollback_candidate': bool
-        # } }
-        self.parking_tracks = {}
-        self.parking_min_dwell = 0.5 # 500ms
-        self.parking_rollback_window = 10.0 # 10s allowed for rollback
-        
+
         self.last_alarm_times = {} # 记录上一次触发告警的时间 {plate_no: timestamp}
-        self.parking_track_id_counter = 0
         self.confirmed_alarm_tracks = [] # 记录确认的告警轨迹 [{'box':..., 'plate':..., 'timestamp':...}]
         self.debounce_seconds = 5.0 # 相同车牌N秒内不重复记录
         self.last_saved_vehicle = {} # 去重缓存: {normalized_plate: {'box':[x1,y1,x2,y2], 'time':ts}}
@@ -335,59 +296,6 @@ class VideoProcessor:
                 self._trigger_parking_change(parking_lot_id, 1)
                 print(f"ParkingCount exit camera={self.camera_id} lot={parking_lot_id} track={tid}")
 
-    def _update_parking_logic_iou(self, box, timestamp, role, parking_lot_id):
-        """
-        基于简单的会话(Session)逻辑进行车位计数 (15s Gap)
-        - 只有当车辆出现(New Session)时计数
-        - 只有当车辆消失 > 15秒 (Session Expired) 后再次出现才算新的
-        """
-        best_iou = 0
-        best_track_id = None
-        
-        # 1. 尝试匹配现有会话 (Session)
-        # self.parking_session_tracker = { track_id: {'box': [], 'last_seen': ts} }
-        for tid, session in self.parking_session_tracker.items():
-            iou = calculate_iou(session['box'], box)
-            if iou > 0.5 and iou > best_iou:
-                best_iou = iou
-                best_track_id = tid
-        
-        if best_track_id is not None:
-            # 匹配成功：更新最后一次出现时间
-            self.parking_session_tracker[best_track_id]['box'] = box
-            self.parking_session_tracker[best_track_id]['last_seen'] = timestamp
-            # 不计数，因为还在同一个会话中
-        else:
-            # 匹配失败：新车辆出现 (New Session) -> 触发计数
-            # 生成新 Session ID
-            new_id = f"{timestamp}_{random.randint(1000, 9999)}"
-            self.parking_session_tracker[new_id] = {
-                'box': box,
-                'last_seen': timestamp,
-                'first_seen': timestamp
-            }
-            
-            # 触发计数变更
-            if role == 'entry':
-                # 入场: 车位 -1 (Occupied +1)
-                self._trigger_parking_change(parking_lot_id, -1)
-                print(f"Parking Entry Counted (New Session {new_id})")
-            elif role == 'exit':
-                # 出场: 车位 +1 (Occupied -1)
-                self._trigger_parking_change(parking_lot_id, 1)
-                print(f"Parking Exit Counted (New Session {new_id})")
-        
-        # 2. 清理过期会话 (Session Cleanup)
-        # 如果超过 15秒 没出现，移除会话
-        keys_to_remove = []
-        for tid, session in self.parking_session_tracker.items():
-            if timestamp - session['last_seen'] > 15.0:
-                keys_to_remove.append(tid)
-        
-        for k in keys_to_remove:
-            del self.parking_session_tracker[k]
-            # print(f"Parking Session {k} expired (>15s)")
-
     def _trigger_parking_change(self, parking_lot_id, delta):
         try:
             from recognition.models import ParkingLot
@@ -520,13 +428,20 @@ class VideoProcessor:
             finally:
                 close_old_connections()
 
+    @staticmethod
+    def _draw_overhead(canvas, observations):
+        if observations:
+            draw_aerial(canvas, observations)
+            cv2.putText(canvas, f"Vehicles in view: {len(observations)}", (20, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 215, 255), 2, cv2.LINE_AA)
+
     def _draw_simple_overlay(self, img, detections):
         """轻量级绘制 (仅用于 Play First 模式)"""
         if not detections or not self.show_overlay:
             return img
             
         try:
-            # 简单的 OpenCV 绘图，不使用 PIL 以追求极致速度
+            self._draw_overhead(img, [d for d in detections if d['kind'] == 'aerial'])
             for det in detections:
                 box = det.get('box')
                 if not box:
@@ -803,7 +718,8 @@ class VideoProcessor:
                     processed_frame = self._draw_simple_overlay(
                         processed_frame_for_detect.copy(), self.latest_analysis_result or [],
                     )
-                    if self.show_overlay and self.flow_ready:
+                    if self.show_overlay and self.flow_ready and not any(
+                            item['kind'] == 'aerial' for item in self.latest_analysis_result or []):
                         self._draw_flow_counts(processed_frame)
                 else:
                     with self._inference_lock:
@@ -996,6 +912,8 @@ class VideoProcessor:
                 box = det.get(field)
                 if box and box[0] is not None:
                     result[field] = [box[0] + x, box[1] + y, box[2] + x, box[3] + y]
+            if 'polygon' in det:
+                result['polygon'] = [[px + x, py + y] for px, py in det['polygon']]
             shifted.append(result)
         return shifted
 
@@ -1176,16 +1094,6 @@ class VideoProcessor:
             recognition_event=rec_event, plate_number=normalized, reason=reason,
             dedupe_key=f'{event_type.value}:{self.camera_id}:{rec_event.pk}',
         )
-
-    def _is_valid_plate(self, plate):
-        if not plate:
-            return False
-        provinces = "京沪津渝冀晋蒙辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新学警港澳使领"
-        if plate[0] not in provinces:
-            return False
-        p7 = re.compile(rf'^[{provinces}][A-HJ-NP-Z][A-HJ-NP-Z0-9]{{5}}$')
-        p8 = re.compile(rf'^[{provinces}][A-HJ-NP-Z][A-HJ-NP-Z0-9]{{6}}$')
-        return bool(p7.match(plate)) or bool(p8.match(plate))
 
     def _update_static_status(self, plate_no, center, box, current_time):
         track = self.vehicle_tracks.get(plate_no)
@@ -1397,7 +1305,11 @@ class VideoProcessor:
 
         x1, y1, x2, y2 = box
         center = ((x1 + x2) // 2, (y1 + y2) // 2)
-        sides = self.track_side_status.setdefault(track_id, {})
+        # Reacquisition after a long absence is not evidence of a line crossing.
+        last_frame, sides = self.track_side_status.get(track_id, (0, {}))
+        if self.flow_frame_number - last_frame > 3:
+            sides = {}
+        self.track_side_status[track_id] = self.flow_frame_number, sides
         for index, line in enumerate(self.count_lines):
             side = self._big_side(line, center)
             if index in sides and sides[index] != side:
@@ -1407,6 +1319,7 @@ class VideoProcessor:
 
     def _track_flow_objects(self, frame, objects):
         h, w = frame.shape[:2]
+        self.flow_frame_number += 1
         if not self.count_lines or self.count_lines[0][2] != w or self.count_lines[0][1] != h // 2:
             self.count_lines = [
                 [0, h // 2, w, h // 2, (0, 0, 255), 2],
@@ -1574,6 +1487,7 @@ class VideoProcessor:
             detections = []
             objects = []
             objects_analyzed = False
+            overhead = []
 
             if self.flow_model is not None:
                 try:
@@ -1584,12 +1498,20 @@ class VideoProcessor:
                             self.helmet_detector.img_size if self.helmet_ready else 640,
                             self.conf_thres, self.iou_thres, [0, 1, 2, 3, 5, 7],
                         )
+                        overhead = self.model_loader.aerial.detect(frame, objects)
                     objects_analyzed = True
                 except Exception:
                     logger.exception("Shared object detection failed")
 
             try:
-                if objects_analyzed:
+                if overhead:
+                    # Top-down observations must not increment traffic or parking.
+                    detections.extend(overhead)
+                    if canvas is not None:
+                        self._draw_overhead(canvas, overhead)
+                    if not still and self.flow_started_at is not None:
+                        self.save_flow_stats()
+                elif objects_analyzed:
                     mark = time.time()
                     if not still and self.camera_id and self.flow_ready and self.flow_started_at is not None and (
                             mark - self.flow_analyzed_at > 10 or mark - self.flow_started_at >= 60):
@@ -1612,7 +1534,9 @@ class VideoProcessor:
 
             try:
                 with self.model_loader.inference_lock:
-                    canvas, plates = self._detect_plates(frame, canvas, timestamp, objects, still)
+                    canvas, plates = self._detect_plates(
+                        frame, canvas, timestamp, objects, still, count_gate=not overhead,
+                    )
                 detections.extend(plates)
             except Exception:
                 logger.exception("Plate detection failed")
@@ -1624,9 +1548,8 @@ class VideoProcessor:
                 )
             return canvas if draw else frame, detections
 
-    def _detect_plates(self, img0, orgimg, timestamp, objects, still):
+    def _detect_plates(self, img0, orgimg, timestamp, objects, still, *, count_gate=True):
         h, w = img0.shape[:2]
-        img_size = 640
         vehicle_candidates = []
         if getattr(settings, 'LPR_USE_VEHICLE_DETECT', True):
             vehicle_candidates = [
@@ -1634,362 +1557,285 @@ class VideoProcessor:
                 if obj['class_id'] in FLOW_VEHICLE_TYPES and obj['confidence'] >= 0.35
             ]
 
-        # 预处理
-        img = letterbox(img0, new_shape=img_size)[0]
-        img = img[:, :, ::-1].transpose(2, 0, 1)  # BGR to RGB, to 3x416x416
-        img = np.ascontiguousarray(img)
-        img = torch.from_numpy(img).to(self.device)
-        img = img.float()
-        img /= 255.0
-        if img.ndimension() == 3:
-            img = img.unsqueeze(0)
-
-            
-        # 推理
-        pred = self.detect_model(img)[0]
-        pred = non_max_suppression_face(pred, self.conf_thres, self.iou_thres)
-        
-        detections = []
-        parking_role = None
-        parking_lot_id = None
-        parking_boxes = None
-        if self.camera_id and not still:
+        plates, cars = detect_regions(img0, self.device, self.detect_model, self.conf_thres, self.iou_thres)
+        if count_gate and self.camera_id and not still:
             try:
                 role, lot_id = self._get_parking_role_and_lot()
-                if role in ['entry', 'exit'] and lot_id:
-                    parking_role = role
-                    parking_lot_id = lot_id
-                    parking_boxes = []
+                if role in ('entry', 'exit') and lot_id:
+                    # A car and its plate must never be two crossing candidates.
+                    self._parking_update_from_boxes(cars, timestamp, role, lot_id, self._get_parking_count_line_y(h))
             except Exception:
-                parking_role = None
-                parking_lot_id = None
-                parking_boxes = None
-        
-        for i, det in enumerate(pred):
-            if len(det):
-                det[:, :4] = scale_coords(img.shape[2:], det[:, :4], img0.shape).round()
-                for j in range(det.size()[0]):
-                    try:
-                        xyxy = det[j, :4].view(-1).tolist()
-                        conf = float(det[j, 4].cpu().numpy()) # 置信度
-                        plate_conf = int(conf * 100) # 车牌置信度百分比
-                        
-                        x1, y1, x2, y2 = int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3])
-                        
-                        # 计算中心点
-                        center_x = (x1 + x2) / 2
-                        center_y = (y1 + y2) / 2
-                        
-                        # 边界检查
-                        x1, y1 = max(0, x1), max(0, y1)
-                        x2, y2 = min(w, x2), min(h, y2)
-                        
-                        if x2 <= x1 or y2 <= y1:
-                            continue
+                logger.exception("Parking line update failed")
 
-                        if parking_boxes is not None:
-                            bw = x2 - x1
-                            bh = y2 - y1
-                            if bw > 0 and bh > 0:
-                                vx1 = max(0, x1 - int(bw * 1.5))
-                                vy1 = max(0, y1 - int(bh * 3.0))
-                                vx2 = min(w, x2 + int(bw * 1.5))
-                                vy2 = min(h, y2 + int(bh * 1.2))
-                                if vx2 > vx1 and vy2 > vy1:
-                                    parking_boxes.append([vx1, vy1, vx2, vy2])
-                        
-                        # 裁剪车牌区域
-                        roi_img = img0[y1:y2, x1:x2]
-                        
-                        if roi_img.size == 0:
-                            continue
+        detections = []
+        for box, conf in plates:
+            try:
+                plate_no = read_plate(img0, box, self.device, self.plate_rec_model)
+                if not plate_no:
+                    continue
+                plate_conf = int(conf * 100)
+                x1, y1, x2, y2 = box
+                center_x, center_y = (x1 + x2) / 2, (y1 + y2) / 2
+                roi_img = img0[y1:y2, x1:x2]
+                try:
+                    plate_color = plate_color_rec(roi_img, self.color_model, self.device)
+                except Exception:
+                    plate_color = "Unknown"
 
-                        # 车牌识别逻辑
-                        try:
-                            plate_no = get_plate_result(roi_img, self.device, self.plate_rec_model, is_color=True)
-                        except Exception:
-                            plate_no = "Unknown"
-                        
-                        if not self._is_valid_plate(plate_no):
-                            continue
-                        
-                        try:
-                            plate_color = plate_color_rec(roi_img, self.color_model, self.device)
-                        except Exception:
-                            plate_color = "Unknown"
-                        
-                        # 计算静止时长
-                        static_duration = 0.0
-                        if not still:
-                            static_duration = self._update_static_status(
-                                plate_no, (center_x, center_y), [x1, y1, x2, y2], timestamp,
-                            )
+                # 计算静止时长
+                static_duration = 0.0
+                if not still:
+                    static_duration = self._update_static_status(
+                        plate_no, (center_x, center_y), [x1, y1, x2, y2], timestamp,
+                    )
 
-                        # 车辆框：优先采用车辆检测结果，否则回退到扩展法
-                        vx1, vy1, vx2, vy2 = None, None, None, None
-                        if vehicle_candidates:
-                            cx = int((x1 + x2) / 2)
-                            cy = int((y1 + y2) / 2)
-                            best_area = -1.0
-                            best_box = None
-                            ux1, uy1, ux2, uy2 = w, h, 0, 0
-                            found = False
-                            for vb in vehicle_candidates:
-                                if cx >= vb[0] and cx <= vb[2] and cy >= vb[1] and cy <= vb[3]:
-                                    found = True
-                                    area = (vb[2] - vb[0]) * (vb[3] - vb[1])
-                                    if area > best_area:
-                                        best_area = area
-                                        best_box = vb
-                                    if vb[0] < ux1: ux1 = vb[0]
-                                    if vb[1] < uy1: uy1 = vb[1]
-                                    if vb[2] > ux2: ux2 = vb[2]
-                                    if vb[3] > uy2: uy2 = vb[3]
-                            if found:
-                                union_area = max(0, ux2 - ux1) * max(0, uy2 - uy1)
-                                if union_area >= best_area * 1.2:
-                                    vx1, vy1, vx2, vy2 = ux1, uy1, ux2, uy2
-                                else:
-                                    vx1, vy1, vx2, vy2 = best_box
-                            # 质量门槛
-                            if vx1 is not None:
-                                pw = max(1, x2 - x1)
-                                ph = max(1, y2 - y1)
-                                vw = max(1, vx2 - vx1)
-                                vh = max(1, vy2 - vy1)
-                                frame_area = max(1, w * h)
-                                vehicle_area = vw * vh
-                                plate_area = pw * ph
-                                if (vehicle_area / frame_area) < 0.015:
-                                    vx1, vy1, vx2, vy2 = None, None, None, None
-                                elif (plate_area / vehicle_area) > 0.25:
-                                    vx1, vy1, vx2, vy2 = None, None, None, None
-                                elif vw < pw * 2.2 or vh < ph * 1.4:
-                                    vx1, vy1, vx2, vy2 = None, None, None, None
-                                else:
-                                    ar = vw / float(vh)
-                                    if ar < 0.5 or ar > 3.5:
-                                        vx1, vy1, vx2, vy2 = None, None, None, None
-                        
-                        # 已移除回退策略：严格按照检测结果，无检测则无框
-                        # if vx1 is None:
-                        #     # 回退：比例扩展（保底策略，尽量覆盖整车）
-                        #     bw = x2 - x1
-                        #     bh = y2 - y1
-                        #     vx1 = max(0, x1 - int(bw * 2.0))
-                        #     vy1 = max(0, y1 - int(bh * 5.0))
-                        #     vx2 = min(w, x2 + int(bw * 2.0))
-                        #     vy2 = min(h, y2 + int(bh * 2.5))
+                # 车辆框只采用实际车辆检测结果
+                vx1, vy1, vx2, vy2 = None, None, None, None
+                if vehicle_candidates:
+                    cx = int((x1 + x2) / 2)
+                    cy = int((y1 + y2) / 2)
+                    best_area = -1.0
+                    best_box = None
+                    ux1, uy1, ux2, uy2 = w, h, 0, 0
+                    found = False
+                    for vb in vehicle_candidates:
+                        if cx >= vb[0] and cx <= vb[2] and cy >= vb[1] and cy <= vb[3]:
+                            found = True
+                            area = (vb[2] - vb[0]) * (vb[3] - vb[1])
+                            if area > best_area:
+                                best_area = area
+                                best_box = vb
+                            if vb[0] < ux1: ux1 = vb[0]
+                            if vb[1] < uy1: uy1 = vb[1]
+                            if vb[2] > ux2: ux2 = vb[2]
+                            if vb[3] > uy2: uy2 = vb[3]
+                    if found:
+                        union_area = max(0, ux2 - ux1) * max(0, uy2 - uy1)
+                        if union_area >= best_area * 1.2:
+                            vx1, vy1, vx2, vy2 = ux1, uy1, ux2, uy2
+                        else:
+                            vx1, vy1, vx2, vy2 = best_box
+                    # 质量门槛
+                    if vx1 is not None:
+                        pw = max(1, x2 - x1)
+                        ph = max(1, y2 - y1)
+                        vw = max(1, vx2 - vx1)
+                        vh = max(1, vy2 - vy1)
+                        frame_area = max(1, w * h)
+                        vehicle_area = vw * vh
+                        plate_area = pw * ph
+                        if (vehicle_area / frame_area) < 0.015:
+                            vx1, vy1, vx2, vy2 = None, None, None, None
+                        elif (plate_area / vehicle_area) > 0.25:
+                            vx1, vy1, vx2, vy2 = None, None, None, None
+                        elif vw < pw * 2.2 or vh < ph * 1.4:
+                            vx1, vy1, vx2, vy2 = None, None, None, None
+                        else:
+                            ar = vw / float(vh)
+                            if ar < 0.5 or ar > 3.5:
+                                vx1, vy1, vx2, vy2 = None, None, None, None
 
-                        # 车辆颜色识别 (使用车辆框裁剪)
-                        try:
-                            if vx1 is not None:
-                                car_roi = img0[vy1:vy2, vx1:vx2]
-                                if car_roi.size > 0:
-                                    car_color, car_color_conf = get_color_and_score(self.car_color_model, car_roi, self.device)
-                                    car_color_conf = int(car_color_conf * 100)
-                                else:
-                                    car_color = "Unknown"
-                                    car_color_conf = 0
-                            else:
-                                car_color = "Unknown"
-                                car_color_conf = 0
-                        except Exception:
+                # 车辆颜色识别 (使用车辆框裁剪)
+                try:
+                    if vx1 is not None:
+                        car_roi = img0[vy1:vy2, vx1:vx2]
+                        if car_roi.size > 0:
+                            car_color, car_color_conf = get_color_and_score(self.car_color_model, car_roi, self.device)
+                            car_color_conf = int(car_color_conf * 100)
+                        else:
                             car_color = "Unknown"
                             car_color_conf = 0
+                    else:
+                        car_color = "Unknown"
+                        car_color_conf = 0
+                except Exception:
+                    car_color = "Unknown"
+                    car_color_conf = 0
 
-                        # 检查是否是重点车牌，如果是则标红
-                        # 检查是否是静止超时，如果是则标黄
-                        color = (0, 255, 0)
-                        warning_text = None
-                        alarm_type = None # 新增：记录告警类型
-                        
-                        # 1. 检查重点车牌 (Red)
-                        normalized_plate = plate_no.replace(" ", "").upper()
-                        is_new_alarm = False
-                        
-                        # 先尝试从 confirmed_alarm_tracks 中寻找匹配 (IoU > 0.5)
-                        # 优先使用“已确认”的身份，防止 OCR 抖动导致颜色闪烁
-                        matched_alarm_track = None
-                        
-                        # 检查当前 OCR 结果是否在重点名单中
-                        is_ocr_hit = not still and normalized_plate in self.alarm_plates
-                        
-                        if is_ocr_hit:
-                             # 如果 OCR 直接命中，更新或创建 confirmed_alarm_tracks
-                             existing_track = next((t for t in self.confirmed_alarm_tracks if t['plate'] == normalized_plate), None)
-                             if existing_track:
-                                 existing_track['box'] = [x1, y1, x2, y2]
-                                 existing_track['timestamp'] = timestamp
-                                 matched_alarm_track = existing_track
-                             else:
-                                 new_track = {
-                                     'box': [x1, y1, x2, y2],
-                                     'plate': normalized_plate,
-                                     'timestamp': timestamp,
-                                     'alarm_sent': False # 初始化为 False，稍后处理触发逻辑
-                                 }
-                                 self.confirmed_alarm_tracks.append(new_track)
-                                 matched_alarm_track = new_track
-                        elif not still:
-                            # 如果 OCR 没命中，尝试空间匹配
-                            for track in self.confirmed_alarm_tracks[:]:
-                                # 清理过期轨迹 (10秒) - 增加持久化时间防止重复弹窗
-                                if timestamp - track['timestamp'] > 10.0:
-                                    self.confirmed_alarm_tracks.remove(track)
-                                    continue
-                                
-                                iou = calculate_iou(track['box'], [x1, y1, x2, y2])
-                                if iou > 0.5:
-                                    # 匹配成功，继承身份
-                                    track['box'] = [x1, y1, x2, y2]
-                                    track['timestamp'] = timestamp
-                                    matched_alarm_track = track
-                                    break
-                        
-                        # 如果匹配到了重点车牌 (无论是 OCR 命中还是空间继承)
-                        if matched_alarm_track:
-                            color = (0, 0, 255) # Red
-                            warning_text = "WARNING"
-                            alarm_type = 'plate'
-                            
-                            # 触发逻辑：只有当 alarm_sent 为 False 时才触发
-                            if not matched_alarm_track.get('alarm_sent'):
-                                matched_alarm_track['alarm_sent'] = True
-                                is_new_alarm = True
-                        
-                        
-                        # 2. 检查静止超时 (Yellow) - 优先级低于重点车牌
-                        # 如果已经是重点车牌，颜色保持红色，但如果静止超时了，是否需要触发静止告警？
-                        # 用户说“别一下红一下黄”，说明如果不红，就黄。
-                        # 如果已经是红了 (alarm_type='plate')，就不需要变黄。
-                        
-                        is_static_alarmed = False
-                        track = None if still else self.vehicle_tracks.get(plate_no)
-                        if track and track.get('is_alarmed'):
-                            is_static_alarmed = True
-                        
-                        # 只有当不是重点车牌时，才考虑变黄
-                        if alarm_type != 'plate':
-                            if static_duration > 0 or is_static_alarmed:
-                                should_popup = False
-                                matched_rule = None
-                                
-                                # A. 检查特定车牌规则 (Specific)
-                                if normalized_plate in self.specific_static_rules:
-                                    threshold, rule = self.specific_static_rules[normalized_plate]
-                                    # 严格时间检查，不依赖 is_static_alarmed，防止全局规则诱发
-                                    if static_duration > threshold:
-                                        should_popup = True # 特定规则触发弹窗
-                                        matched_rule = rule
-                                
-                                # B. 检查全局规则 (Global)
-                                elif not matched_rule: 
-                                    for threshold, rule in self.static_rules:
-                                        # 严格时间检查
-                                        if static_duration > threshold:
-                                            should_popup = False # 全局规则不弹窗
-                                            matched_rule = rule
-                                            break
-                                
-                                # 如果虽然没满足时间，但之前已经是 static 状态 (is_static_alarmed=True)，
-                                # 且 track 存在，我们应该保持黄色框（但不弹窗，除非刚刚满足条件）。
-                                # 这里的逻辑是为了决定是否进入“告警流程”。
-                                # 如果 matched_rule 为空，但 is_static_alarmed 为 True，说明可能处于 OCR 抖动期，
-                                # 或者处于“满足低级规则但不满足高级规则”的中间态？
-                                # 不，如果满足低级规则，上面就会匹配到。
-                                # 所以如果 matched_rule 为空 且 is_static_alarmed 为 True，说明当前 static_duration 
-                                # 实际上小于所有阈值（可能因为重置了）。
-                                # 在这种情况下，为了防闪烁，我们应该维持上一次的状态。
-                                # 但上一次是什么规则？不知道。
-                                # 简单起见，如果 is_static_alarmed，且没匹配到新规则，就维持黄色，但不触发新事件。
-                                if not matched_rule and is_static_alarmed:
-                                     # 维持黄色，但不触发事件
-                                     color = (0, 255, 255) # Yellow
-                                     alarm_type = 'static'
-                                     # 仅更新 track 状态，不设 alarm_sent
-                                     if track:
-                                         track['is_alarmed'] = True
-                                
-                                elif matched_rule:
-                                    color = (0, 255, 255) # Yellow
-                                    warning_text = "STATIC"
-                                    alarm_type = 'static'
-                                    
-                                    # 激活粘性告警状态
-                                    if track:
-                                        track['is_alarmed'] = True
-                                        
-                                        # 检查是否需要触发新告警 (Popup or Sidebar)
-                                        if should_popup:
-                                            # 如果需要弹窗，检查是否已弹过
-                                            if not track.get('popup_sent'):
-                                                track['popup_sent'] = True
-                                                track['alarm_sent'] = True # 同时也标记为已发送
-                                                is_new_alarm = True # 触发弹窗
-                                        else:
-                                            # 如果不需要弹窗，检查是否已记录过 (Sidebar)
-                                            if not track.get('alarm_sent'):
-                                                track['alarm_sent'] = True
-                                                is_new_alarm = True
-                        else:
-                             # 如果是重点车牌，同时也静止了，我们可以选择更新 track 的状态，但不改变颜色
-                             if track and (static_duration > 0):
-                                 # 仅仅是为了保持逻辑一致性，不影响显示
-                                 pass
-                        
-                        detections.append({
-                            'kind': 'plate',
-                            'label': plate_no,
-                            'confidence': conf,
-                            'plate': plate_no,
-                            'color': car_color,
-                            'plate_color': plate_color,
-                            'box': [x1, y1, x2, y2],
-                            'vehicle_box': [vx1, vy1, vx2, vy2],
-                            'score': conf, 
-                            'color_conf': car_color_conf, 
-                            'static_duration': round(static_duration, 1), 
-                            'timestamp': timestamp, 
-                            'alarm_type': alarm_type, 
-                            'is_new_alarm': is_new_alarm, # 标记是否为新触发的告警
-                            'rule_plate': matched_alarm_track['plate'] if matched_alarm_track else None # 传递正确规则车牌
-                        })
+                # 检查是否是重点车牌，如果是则标红
+                # 检查是否是静止超时，如果是则标黄
+                color = (0, 255, 0)
+                warning_text = None
+                alarm_type = None # 新增：记录告警类型
 
-                        if orgimg is None:
+                # 1. 检查重点车牌 (Red)
+                normalized_plate = plate_no.replace(" ", "").upper()
+                is_new_alarm = False
+
+                # 先尝试从 confirmed_alarm_tracks 中寻找匹配 (IoU > 0.5)
+                # 优先使用“已确认”的身份，防止 OCR 抖动导致颜色闪烁
+                matched_alarm_track = None
+
+                # 检查当前 OCR 结果是否在重点名单中
+                is_ocr_hit = not still and normalized_plate in self.alarm_plates
+
+                if is_ocr_hit:
+                     # 如果 OCR 直接命中，更新或创建 confirmed_alarm_tracks
+                     existing_track = next((t for t in self.confirmed_alarm_tracks if t['plate'] == normalized_plate), None)
+                     if existing_track:
+                         existing_track['box'] = [x1, y1, x2, y2]
+                         existing_track['timestamp'] = timestamp
+                         matched_alarm_track = existing_track
+                     else:
+                         new_track = {
+                             'box': [x1, y1, x2, y2],
+                             'plate': normalized_plate,
+                             'timestamp': timestamp,
+                             'alarm_sent': False # 初始化为 False，稍后处理触发逻辑
+                         }
+                         self.confirmed_alarm_tracks.append(new_track)
+                         matched_alarm_track = new_track
+                elif not still:
+                    # 如果 OCR 没命中，尝试空间匹配
+                    for track in self.confirmed_alarm_tracks[:]:
+                        # 清理过期轨迹 (10秒) - 增加持久化时间防止重复弹窗
+                        if timestamp - track['timestamp'] > 10.0:
+                            self.confirmed_alarm_tracks.remove(track)
                             continue
-                        if warning_text:
-                            cv2.putText(orgimg, warning_text, (x1, y1 - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
-                            
-                        # 绘制：以整车框为主，车牌框为辅
-                        if vx1 is not None:
-                            cv2.rectangle(orgimg, (vx1, vy1), (vx2, vy2), (255, 255, 0), 2)  # 整车框（蓝/青）
-                        cv2.rectangle(orgimg, (x1, y1), (x2, y2), color, 2)  # 车牌小框（按状态着色）
-                            
-                        # 文本叠加（优先中文，Pillow 支持；否则英文）
-                        lines_cn = [
-                            f"车牌:{plate_no} ({plate_conf}%)",
-                            f"颜色:{car_color} ({car_color_conf}%)",
-                            f"静止:{static_duration:.1f}s",
-                            f"时间:{timestamp:.1f}s"
-                        ]
-                        lines_en = [
-                            f"Plate:{plate_no} {plate_conf}%",
-                            f"Color:{car_color} {car_color_conf}%",
-                            f"Static:{static_duration:.1f}s",
-                            f"Time:{timestamp:.1f}s"
-                        ]
-                        orgimg = self._draw_text(orgimg, (x1, y1), lines_cn, lines_en, color)
-                    except Exception as e:
-                        print(f"Error processing detection {j}: {e}")
-                        continue
-                    
-        if parking_boxes is not None and parking_role and parking_lot_id:
-            try:
-                line_y = self._get_parking_count_line_y(h)
-                self._parking_update_from_boxes(parking_boxes, timestamp, parking_role, parking_lot_id, line_y)
+
+                        iou = calculate_iou(track['box'], [x1, y1, x2, y2])
+                        if iou > 0.5:
+                            # 匹配成功，继承身份
+                            track['box'] = [x1, y1, x2, y2]
+                            track['timestamp'] = timestamp
+                            matched_alarm_track = track
+                            break
+
+                # 如果匹配到了重点车牌 (无论是 OCR 命中还是空间继承)
+                if matched_alarm_track:
+                    color = (0, 0, 255) # Red
+                    warning_text = "WARNING"
+                    alarm_type = 'plate'
+
+                    # 触发逻辑：只有当 alarm_sent 为 False 时才触发
+                    if not matched_alarm_track.get('alarm_sent'):
+                        matched_alarm_track['alarm_sent'] = True
+                        is_new_alarm = True
+
+
+                # 2. 检查静止超时 (Yellow) - 优先级低于重点车牌
+                # 如果已经是重点车牌，颜色保持红色，但如果静止超时了，是否需要触发静止告警？
+                # 用户说“别一下红一下黄”，说明如果不红，就黄。
+                # 如果已经是红了 (alarm_type='plate')，就不需要变黄。
+
+                is_static_alarmed = False
+                track = None if still else self.vehicle_tracks.get(plate_no)
+                if track and track.get('is_alarmed'):
+                    is_static_alarmed = True
+
+                # 只有当不是重点车牌时，才考虑变黄
+                if alarm_type != 'plate':
+                    if static_duration > 0 or is_static_alarmed:
+                        should_popup = False
+                        matched_rule = None
+
+                        # A. 检查特定车牌规则 (Specific)
+                        if normalized_plate in self.specific_static_rules:
+                            threshold, rule = self.specific_static_rules[normalized_plate]
+                            # 严格时间检查，不依赖 is_static_alarmed，防止全局规则诱发
+                            if static_duration > threshold:
+                                should_popup = True # 特定规则触发弹窗
+                                matched_rule = rule
+
+                        # B. 检查全局规则 (Global)
+                        elif not matched_rule:
+                            for threshold, rule in self.static_rules:
+                                # 严格时间检查
+                                if static_duration > threshold:
+                                    should_popup = False # 全局规则不弹窗
+                                    matched_rule = rule
+                                    break
+
+                        # 如果虽然没满足时间，但之前已经是 static 状态 (is_static_alarmed=True)，
+                        # 且 track 存在，我们应该保持黄色框（但不弹窗，除非刚刚满足条件）。
+                        # 这里的逻辑是为了决定是否进入“告警流程”。
+                        # 如果 matched_rule 为空，但 is_static_alarmed 为 True，说明可能处于 OCR 抖动期，
+                        # 或者处于“满足低级规则但不满足高级规则”的中间态？
+                        # 不，如果满足低级规则，上面就会匹配到。
+                        # 所以如果 matched_rule 为空 且 is_static_alarmed 为 True，说明当前 static_duration
+                        # 实际上小于所有阈值（可能因为重置了）。
+                        # 在这种情况下，为了防闪烁，我们应该维持上一次的状态。
+                        # 但上一次是什么规则？不知道。
+                        # 简单起见，如果 is_static_alarmed，且没匹配到新规则，就维持黄色，但不触发新事件。
+                        if not matched_rule and is_static_alarmed:
+                             # 维持黄色，但不触发事件
+                             color = (0, 255, 255) # Yellow
+                             alarm_type = 'static'
+                             # 仅更新 track 状态，不设 alarm_sent
+                             if track:
+                                 track['is_alarmed'] = True
+
+                        elif matched_rule:
+                            color = (0, 255, 255) # Yellow
+                            warning_text = "STATIC"
+                            alarm_type = 'static'
+
+                            # 激活粘性告警状态
+                            if track:
+                                track['is_alarmed'] = True
+
+                                # 检查是否需要触发新告警 (Popup or Sidebar)
+                                if should_popup:
+                                    # 如果需要弹窗，检查是否已弹过
+                                    if not track.get('popup_sent'):
+                                        track['popup_sent'] = True
+                                        track['alarm_sent'] = True # 同时也标记为已发送
+                                        is_new_alarm = True # 触发弹窗
+                                else:
+                                    # 如果不需要弹窗，检查是否已记录过 (Sidebar)
+                                    if not track.get('alarm_sent'):
+                                        track['alarm_sent'] = True
+                                        is_new_alarm = True
+                else:
+                     # 如果是重点车牌，同时也静止了，我们可以选择更新 track 的状态，但不改变颜色
+                     if track and (static_duration > 0):
+                         # 仅仅是为了保持逻辑一致性，不影响显示
+                         pass
+
+                detections.append({
+                    'kind': 'plate',
+                    'label': plate_no,
+                    'confidence': conf,
+                    'plate': plate_no,
+                    'color': car_color,
+                    'plate_color': plate_color,
+                    'box': [x1, y1, x2, y2],
+                    'vehicle_box': [vx1, vy1, vx2, vy2],
+                    'score': conf,
+                    'color_conf': car_color_conf,
+                    'static_duration': round(static_duration, 1),
+                    'timestamp': timestamp,
+                    'alarm_type': alarm_type,
+                    'is_new_alarm': is_new_alarm, # 标记是否为新触发的告警
+                    'rule_plate': matched_alarm_track['plate'] if matched_alarm_track else None # 传递正确规则车牌
+                })
+
+                if orgimg is None:
+                    continue
+                if warning_text:
+                    cv2.putText(orgimg, warning_text, (x1, y1 - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
+
+                # 绘制：以整车框为主，车牌框为辅
+                if vx1 is not None:
+                    cv2.rectangle(orgimg, (vx1, vy1), (vx2, vy2), (255, 255, 0), 2)  # 整车框（蓝/青）
+                cv2.rectangle(orgimg, (x1, y1), (x2, y2), color, 2)  # 车牌小框（按状态着色）
+
+                # 文本叠加（优先中文，Pillow 支持；否则英文）
+                lines_cn = [
+                    f"车牌:{plate_no} ({plate_conf}%)",
+                    f"颜色:{car_color} ({car_color_conf}%)",
+                    f"静止:{static_duration:.1f}s",
+                    f"时间:{timestamp:.1f}s"
+                ]
+                lines_en = [
+                    f"Plate:{plate_no} {plate_conf}%",
+                    f"Color:{car_color} {car_color_conf}%",
+                    f"Static:{static_duration:.1f}s",
+                    f"Time:{timestamp:.1f}s"
+                ]
+                orgimg = self._draw_text(orgimg, (x1, y1), lines_cn, lines_en, color)
             except Exception:
-                pass
+                logger.exception("Plate processing failed for box %s", box)
         return orgimg, detections
 
     def _choose_font(self, size):

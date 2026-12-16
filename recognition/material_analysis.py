@@ -263,10 +263,14 @@ def _rows(counts):
 
 
 def _image(frame, path, detections, cv2):
+    from .core.aerial import draw_aerial
     canvas = frame.copy()
+    draw_aerial(canvas, [item for item in detections if 'polygon' in item])
     colors = {'plate': (225, 195, 55), 'no_helmet': (65, 80, 240), 'wearing_helmet': (75, 195, 90)}
     height, width = canvas.shape[:2]
     for item in detections:
+        if 'polygon' in item:
+            continue
         x1, y1, x2, y2 = item['box']
         color = colors.get(item['kind'], (220, 135, 60))
         x1, x2 = max(0, min(width - 1, x1)), max(0, min(width - 1, x2))
@@ -298,32 +302,26 @@ class LocalDetector:
             raise MaterialError('本地识别模型未就绪，请联系管理员检查模型权重。')
 
     def __call__(self, frame):
-        import numpy as np
         import torch
         from .core.helmet_detector import detect_coco_objects
-        from .core.plate_recognition.plate_rec import get_plate_result
-        from .core.utils.datasets import letterbox
-        from .core.utils.general import non_max_suppression_face, scale_coords
+        from .core.plate_detection import detect_regions, read_plate
         models = self.models
         device = models['device']
         with self.loader.inference_lock, torch.inference_mode():
             objects = detect_coco_objects(self.flow, device, frame, 640, 0.25, 0.45, [0, 1, 2, 3, 5, 7])
-            results = [{'kind': 'person' if obj['class_id'] == 0 else 'vehicle',
-                        'box': [int(v) for v in obj['box']]} for obj in objects]
+            overhead = self.loader.aerial.detect(frame, objects)
+            if overhead:
+                results = [dict(item, kind='vehicle') for item in overhead]
+            else:
+                results = [{'kind': 'person' if obj['class_id'] == 0 else 'vehicle',
+                            'box': obj['box']} for obj in objects]
             results.extend({'kind': hit['status'], 'box': [int(v) for v in hit['box']]}
                            for hit in self.helmet.detect(frame, objects=objects) if hit['status'] in LABELS)
-            pixels = letterbox(frame, new_shape=640)[0][:, :, ::-1].transpose(2, 0, 1)
-            tensor = torch.from_numpy(np.ascontiguousarray(pixels)).to(device).float().unsqueeze(0) / 255.0
-            for plates in non_max_suppression_face(models['detect_model'](tensor)[0], 0.3, 0.45):
-                if len(plates):
-                    plates[:, :4] = scale_coords(tensor.shape[2:], plates[:, :4], frame.shape).round()
-                for plate in plates.tolist():
-                    x1, y1, x2, y2 = map(int, plate[:4])
-                    height, width = frame.shape[:2]
-                    x1, x2, y1, y2 = max(0, x1), min(width, x2), max(0, y1), min(height, y2)
-                    if x2 > x1 and y2 > y1:
-                        text = get_plate_result(frame[y1:y2, x1:x2], device, models['plate_rec_model'], is_color=True)
-                        results.append({'kind': 'plate', 'box': [x1, y1, x2, y2], 'text': str(text or '')})
+            plates, _ = detect_regions(frame, device, models['detect_model'])
+            for box, _ in plates:
+                text = read_plate(frame, box, device, models['plate_rec_model'])
+                if text:
+                    results.append({'kind': 'plate', 'box': box, 'text': text})
         return results
 
 
@@ -377,7 +375,11 @@ def _analyze_video(job, folder, cap, detect, cv2):
         scale = min(1.0, 960 / max(frame.shape[:2]))
         if scale < 1:
             frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-            detections = [dict(item, box=[round(v * scale) for v in item['box']]) for item in detections]
+            detections = [
+                dict(item, polygon=[[round(x * scale), round(y * scale)] for x, y in item['polygon']])
+                if 'polygon' in item else dict(item, box=[round(v * scale) for v in item['box']])
+                for item in detections
+            ]
         _image(frame, folder / basename, detections, cv2)
         keyframes.append(dict(entry, asset=basename))
 

@@ -19,3 +19,5 @@ Desktop.ini
 # Large local test media stays on the development machine, not in Git history.
 test_resources/**/3858833-uhd_3840_2160_24fps.mp4
 
+# Optional pinned aerial model, installed locally with tools/install_aerial.py
+recognition/core/weights/yolo11n-obb.pt

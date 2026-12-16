@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import torch
 
+from .aerial import AerialDetector
+
 CORE_DIR = Path(__file__).resolve().parent
 _LEGACY_PACKAGES = {'models', 'utils', 'plate_recognition', 'car_recognition'}
 _LEGACY_DETECTOR_WEIGHTS = {CORE_DIR / 'weights' / name for name in ('detect.pt', 'yolov5s.pt')}
@@ -95,6 +97,7 @@ class ModelLoader:
         self.flow_model = None
         self.helmet_detector = None
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.aerial = AerialDetector(self.device)
         print(f"Loading models on {self.device}...")
         
         # Load Detect Model
